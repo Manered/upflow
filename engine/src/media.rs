@@ -32,6 +32,7 @@ struct Stream {
     disposition: Disposition,
     pix_fmt: Option<String>,
     level: Option<i32>,
+    has_b_frames: u8,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +122,8 @@ pub struct Media {
     pub(crate) profile: Option<String>,
     pub(crate) level: Option<i32>,
     pub(crate) pixel_format: Option<String>,
+    #[serde(skip)]
+    pub(crate) has_b_frames: u8,
     pub(crate) audio_profile: Option<String>,
     pub(crate) has_video_duration: bool,
 }
@@ -182,7 +185,7 @@ pub(crate) async fn probe(
                 "-format_whitelist",
                 LOCAL_FORMATS,
                 "-show_entries",
-                "stream=index,codec_type,codec_name,profile,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,time_base,duration,start_time,nb_frames,bit_rate,sample_rate,channel_layout,pix_fmt,level:stream_disposition=attached_pic:stream_tags=DURATION:format=format_name,duration",
+                "stream=index,codec_type,codec_name,profile,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,time_base,duration,start_time,nb_frames,bit_rate,sample_rate,channel_layout,pix_fmt,level,has_b_frames:stream_disposition=attached_pic:stream_tags=DURATION:format=format_name,duration",
                 "-of",
                 "json",
                 "-i",
@@ -262,9 +265,79 @@ pub(crate) async fn probe(
         profile: video.profile.clone(),
         level: video.level,
         pixel_format: video.pix_fmt.clone(),
+        has_b_frames: video.has_b_frames,
         audio_profile: audio.and_then(|s| s.profile.clone()),
         has_video_duration: video_duration.is_some(),
     })
+}
+
+pub(crate) async fn verify_reordered_timestamps(
+    media: &Media,
+    tools: &Tools,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    if media.has_b_frames == 0 {
+        return Ok(());
+    }
+
+    #[derive(Deserialize)]
+    struct Packet {
+        pts: i64,
+        dts: i64,
+    }
+    #[derive(Deserialize)]
+    struct PacketProbe {
+        packets: Vec<Packet>,
+    }
+
+    let output = process::capture(
+        process::command(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                LOCAL_FORMATS,
+                "-select_streams",
+            ])
+            .arg(media.video_index.to_string())
+            .args(["-show_entries", "packet=pts,dts", "-of", "json", "-i"])
+            .arg(&media.path),
+        cancel,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(ffmpeg_error(
+            &String::from_utf8_lossy(&output.stderr),
+            "invalidOutput",
+            "Could not check the exported frame timing.",
+        ));
+    }
+    let data: PacketProbe = serde_json::from_slice(&output.stdout).map_err(|e| {
+        Error::new(
+            "invalidOutput",
+            "Could not read the exported frame timing.",
+            e,
+        )
+    })?;
+
+    // Reordered frames need different presentation offsets. Some Windows
+    // drivers emit B-frames but assign every packet the same offset.
+    if let Some((first, rest)) = data.packets.split_first() {
+        let offset = i128::from(first.pts) - i128::from(first.dts);
+        if rest
+            .iter()
+            .any(|packet| i128::from(packet.pts) - i128::from(packet.dts) != offset)
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::new(
+        "invalidFrameTiming",
+        "GPU encoding produced frames with incorrect playback timing.",
+        "",
+    ))
 }
 
 pub(crate) async fn encoder_time_base(

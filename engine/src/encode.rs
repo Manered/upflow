@@ -1,7 +1,10 @@
 use crate::{
     acceleration::{download_format, Acceleration, GpuEncoder},
     checkpoint::CheckpointKey,
-    media::{detect_patch, encoder_time_base, null_device, probe, LOCAL_FORMATS},
+    media::{
+        detect_patch, encoder_time_base, null_device, probe, verify_reordered_timestamps,
+        LOCAL_FORMATS,
+    },
     mp4,
     output::{deliver, output_directory, validate},
     process,
@@ -449,6 +452,9 @@ impl Encoder<'_> {
                                 error.message,
                                 error.detail
                             ));
+                            if error.code == "invalidFrameTiming" {
+                                break;
+                            }
                         }
                         Err(error) => return Err(error),
                     }
@@ -505,6 +511,9 @@ impl Encoder<'_> {
             ));
         }
         let media = self.verify(target, frames, true, cancel).await?;
+        if matches!(encoder, GpuEncoder::MediaFoundation) {
+            verify_reordered_timestamps(&media, &self.job.tools, cancel).await?;
+        }
         Ok(Encoded {
             media,
             frames,
@@ -741,7 +750,9 @@ impl Encoder<'_> {
             "250",
         ]);
         match pass {
-            Pass::GpuOutput(encoder) => encoder.configure(&mut command, self.gpu_level, cuda_frames),
+            Pass::GpuOutput(encoder) => {
+                encoder.configure(&mut command, self.gpu_level, cuda_frames)
+            }
             Pass::Analysis | Pass::SoftwareOutput => {
                 let number = if matches!(pass, Pass::Analysis) {
                     "1"

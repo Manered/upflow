@@ -16,7 +16,7 @@ Those packets cover about 85 ms. A decoder can encounter a channel layout change
 
 ## Why the MP4 index stays at the front
 
-The `moov` box contains the track information and tells the player where to find each packet. In v1.1.0, upflow keeps the rewritten `moov` ahead of the media data. If the index needs more room, upflow moves the media data forward and updates the offsets. Keeping the index up front fixed desktop playback in testing.
+The `moov` box contains the track information and tells the player where to find each packet. In v1.1.1, upflow keeps the rewritten `moov` ahead of the media data. If the index needs more room, upflow moves the media data forward and updates the offsets. Keeping the index up front fixed desktop playback in testing.
 
 The patch changes the file TikTok receives. What TikTok does with the audio mismatch during upload processing is unknown. **Export details** tells you whether upflow applied the patch to your file.
 

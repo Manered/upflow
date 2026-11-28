@@ -10,6 +10,69 @@ fn ffmpeg_tools() -> Tools {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires FFmpeg and FFprobe with libx264"]
+async fn rejects_b_frames_with_flat_presentation_offsets() {
+    let tools = ffmpeg_tools();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("ordered.mp4");
+    let broken = directory.path().join("bad-timestamps.mp4");
+    let cancel = CancellationToken::new();
+    let encode = process::capture(
+        process::command(&tools.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=30:d=1",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "2",
+                "-x264-params",
+                "b-adapt=0",
+            ])
+            .arg(&source),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(encode.status.success(), "{:?}", encode.stderr);
+    let remux = process::capture(
+        process::command(&tools.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&source)
+            .args([
+                "-c",
+                "copy",
+                "-bsf:v",
+                "setts=pts=DTS",
+                "-avoid_negative_ts",
+                "make_zero",
+            ])
+            .arg(&broken),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(remux.status.success(), "{:?}", remux.stderr);
+    let valid = probe(&source, &tools, &cancel).await.unwrap();
+    let invalid = probe(&broken, &tools, &cancel).await.unwrap();
+    assert!(valid.has_b_frames > 0 && invalid.has_b_frames > 0);
+    verify_reordered_timestamps(&valid, &tools, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        verify_reordered_timestamps(&invalid, &tools, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "invalidFrameTiming"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires FFmpeg and FFprobe with libx264"]

@@ -14,7 +14,7 @@ upflow is a portable Windows 11 app for getting videos ready to upload to TikTok
 
 Change the video bitrate or GPU settings under **Settings → Encoder**. upflow can resize matching clips together and shows progress in the Windows taskbar.
 
-See [how upflow patches videos](docs/PATCHING.md) or read the [v1.1.0 changelog](CHANGELOG.md).
+See [how upflow patches videos](docs/PATCHING.md)
 
 ## Build from source
 
