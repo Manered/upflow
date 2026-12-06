@@ -1,4 +1,4 @@
-import type { FrameSize } from "./native";
+import type { FrameSize } from "./api";
 
 const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 

@@ -1,19 +1,15 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import * as Select from "@radix-ui/react-select";
 import * as Switch from "@radix-ui/react-switch";
-import { Check, ChevronDown, LoaderCircle, Minus, Monitor, Moon, Plus, Sun, X } from "lucide-react";
+import { LoaderCircle, Minus, Monitor, Moon, Plus, Sun, X } from "lucide-react";
 import { useRef, useState, type FocusEvent } from "react";
-import { bitrateStepKbps, bitrateSteps, desktop, failure, type Settings } from "./native";
-import { Button } from "./ui";
+import { desktop, failure, type Settings } from "./api";
+import { Button, closeAndFocus } from "./components";
 
 const themes = [
   { value: "system", name: "System", icon: Monitor },
   { value: "light", name: "Light", icon: Sun },
   { value: "dark", name: "Dark", icon: Moon },
 ] as const;
-
-const bitrateFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-const bitrateOptions = Array.from({ length: bitrateSteps }, (_, index) => (index + 1) * bitrateStepKbps);
 
 export function SettingsDialog({
   value,
@@ -121,11 +117,7 @@ export function SettingsDialog({
               outputButton.current?.focus();
             }
           }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            returnFocus();
-            onClose();
-          }}
+          onCloseAutoFocus={closeAndFocus(onClose, returnFocus)}
         >
           <div className="modal-header">
             <Dialog.Title>Settings</Dialog.Title>
@@ -195,47 +187,9 @@ export function SettingsDialog({
                   </Button>
                 </div>
               </div>
-              <Toggle
-                id="auto-open"
-                label="Open output folder when finished"
-                checked={draft.openFolderAfterConversion}
-                disabled={busy}
-                onChange={(checked) => update("openFolderAfterConversion", checked)}
-              />
             </section>
             <section className="settings-group" aria-labelledby="encoder-settings">
               <h3 id="encoder-settings">Encoder</h3>
-              <div className="setting-row">
-                <label className="setting-label" htmlFor="video-bitrate">Video bitrate</label>
-                <Select.Root
-                  value={String(draft.videoBitrateKbps)}
-                  disabled={browsing}
-                  onValueChange={(kbps) => update("videoBitrateKbps", Number(kbps))}
-                >
-                  <Select.Trigger id="video-bitrate" className="bitrate-picker">
-                    <Select.Value />
-                    <Select.Icon asChild><ChevronDown /></Select.Icon>
-                  </Select.Trigger>
-                  <Select.Portal>
-                    <Select.Content
-                      className="bitrate-menu"
-                      position="popper"
-                      align="end"
-                      sideOffset={6}
-                      collisionPadding={10}
-                    >
-                      <Select.Viewport className="bitrate-options">
-                        {bitrateOptions.map((kbps) => (
-                          <Select.Item key={kbps} value={String(kbps)} className="bitrate-option">
-                            <Select.ItemText>{bitrateFormat.format(kbps / 1000)} Mbps</Select.ItemText>
-                            <Select.ItemIndicator asChild><Check /></Select.ItemIndicator>
-                          </Select.Item>
-                        ))}
-                      </Select.Viewport>
-                    </Select.Content>
-                  </Select.Portal>
-                </Select.Root>
-              </div>
               <Toggle
                 id="gpu-encoding"
                 label="GPU encoding"

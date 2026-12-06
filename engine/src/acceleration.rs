@@ -8,6 +8,7 @@ const HARDWARE_DECODERS: [&str; 2] = ["d3d11va", "cuda"];
 #[derive(Clone, Copy)]
 pub(crate) enum GpuEncoder {
     Nvenc,
+    Amf,
     MediaFoundation,
 }
 
@@ -15,6 +16,7 @@ impl GpuEncoder {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Nvenc => "h264_nvenc",
+            Self::Amf => "h264_amf",
             Self::MediaFoundation => "h264_mf",
         }
     }
@@ -44,6 +46,27 @@ impl GpuEncoder {
                     "1",
                     "-bf",
                     "3",
+                ]);
+            }
+            Self::Amf => {
+                // b frames would make amf shuffle timestamps around, so they stay off here
+                command.args([
+                    "-profile:v",
+                    "high",
+                    "-level:v",
+                    level,
+                    "-pix_fmt",
+                    "nv12",
+                    "-usage",
+                    "transcoding",
+                    "-quality",
+                    "quality",
+                    "-rc",
+                    "cbr",
+                    "-max_b_frames",
+                    "0",
+                    "-bf",
+                    "0",
                 ]);
             }
             Self::MediaFoundation => {
@@ -100,13 +123,17 @@ impl Acceleration {
         }
         if settings.gpu_encoding {
             let list = ffmpeg_list(&tools.ffmpeg, "-encoders", cancel).await?;
-            acceleration.encoders = [GpuEncoder::Nvenc, GpuEncoder::MediaFoundation]
-                .into_iter()
-                .filter(|encoder| {
-                    list.lines()
-                        .any(|line| line.split_ascii_whitespace().nth(1) == Some(encoder.name()))
-                })
-                .collect();
+            acceleration.encoders = [
+                GpuEncoder::Nvenc,
+                GpuEncoder::Amf,
+                GpuEncoder::MediaFoundation,
+            ]
+            .into_iter()
+            .filter(|encoder| {
+                list.lines()
+                    .any(|line| line.split_ascii_whitespace().nth(1) == Some(encoder.name()))
+            })
+            .collect();
         }
         Ok(acceleration)
     }

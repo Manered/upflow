@@ -8,10 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
-use upflow_engine::{
-    convert, convert_with_retry, inspect, plan_outputs, AudioPatch, Conversion, Event, FrameSize,
-    Settings, Tools,
-};
+use upflow_engine::{convert, convert_with_retry, inspect, plan_outputs, AudioPatch, Conversion, Event, Settings, Tools};
 
 fn tools() -> Tools {
     let binary = |key, name: &str| {
@@ -109,7 +106,6 @@ fn job(source: &Path, base: &Path, tools: &Tools) -> Conversion {
     Conversion {
         source: source.to_owned(),
         directory: Some(base.to_owned()),
-        frame_size: None,
         settings: Settings {
             threads: 2,
             keep_logs: true,
@@ -130,66 +126,6 @@ fn no_staging(base: &Path) {
             .to_string_lossy()
             .starts_with(".upflow-")
     }));
-}
-
-#[tokio::test]
-#[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264 on PATH or set via environment"]
-async fn resize_and_higher_bitrate() {
-    let folder = tempfile::tempdir().unwrap();
-    let base = folder.path();
-    let tools = tools();
-    let input = base.join("square-ish.mp4");
-    fixture(
-        &tools.ffmpeg,
-        &input,
-        "testsrc2=size=640x480:rate=24:duration=0.5",
-        "libx264",
-        None,
-    );
-    let media = inspect(&input, &tools, &CancellationToken::new())
-        .await
-        .unwrap();
-    let suggested = media.suggested_frame_size.unwrap();
-    assert_eq!(
-        suggested,
-        FrameSize {
-            width: 1920,
-            height: 1080
-        }
-    );
-
-    let kept = convert(job(&input, base, &tools), CancellationToken::new(), |_| {})
-        .await
-        .unwrap();
-    let kept = probe(&tools.ffprobe, &kept.path, false);
-    assert_eq!(kept["streams"][0]["width"], 640);
-    assert_eq!(kept["streams"][0]["height"], 480);
-    assert_eq!(kept["streams"][0]["level"], 42);
-
-    let mut resized = job(&input, base, &tools);
-    resized.frame_size = Some(suggested);
-    resized.settings.video_bitrate_kbps = 116_319;
-    let commands = Mutex::new(Vec::new());
-    let output = convert(resized, CancellationToken::new(), |event| {
-        if let Event::Log { line } = event {
-            if line.contains("-b:v") {
-                commands.lock().unwrap().push(line);
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let encoded = probe(&tools.ffprobe, &output.path, false);
-    let stream = &encoded["streams"][0];
-    assert_eq!(stream["width"], suggested.width);
-    assert_eq!(stream["height"], suggested.height);
-    assert_eq!(stream["sample_aspect_ratio"], "1:1");
-    assert_eq!(stream["level"], 50);
-    let commands = commands.into_inner().unwrap();
-    assert_eq!(commands.len(), 2);
-    assert!(commands
-        .iter()
-        .all(|line| line.contains("116319k") && line.contains("pad=1920:1080")));
 }
 
 #[tokio::test]
@@ -234,7 +170,7 @@ async fn inputs_progress_collision_and_errors() {
     ];
     for (name, source, codec, rate, fps, frame_count) in cases {
         let input = folder.join(name);
-        // The minimal release build decodes HEVC, but doesn't bundle libx265 for creating fixtures.
+        // the bundled build decodes hevc but has no libx265 to create fixtures with
         fixture(
             &b.ffmpeg,
             &input,
@@ -338,7 +274,7 @@ async fn inputs_progress_collision_and_errors() {
         assert_eq!(issue.unwrap_err().code, "permissionDenied");
         let limited = Path::new("/dev/shm");
         if let Ok(available) = fs2::available_space(limited) {
-            // A low-frame-rate source gives a large expected output without a large fixture.
+            // a low frame rate source gives a big expected output without a big fixture
             let long = folder.join("long.mp4");
             let seconds = available / 2_000_000 + 30;
             fixture(
@@ -367,7 +303,7 @@ fn settings_round_trip_and_invalid_json() {
     let path = folder.path().join("prefs/settings.json");
     let defaults = Settings::load(&path);
     assert_eq!(defaults.threads, 16);
-    assert_eq!(defaults.video_bitrate_kbps, 16_617);
+    assert_eq!(defaults.video_bitrate_kbps, 16_600);
     assert!(defaults.use_source_directory);
     assert!(defaults.gpu_encoding && defaults.gpu_decoding);
     let custom = Settings {
@@ -375,8 +311,7 @@ fn settings_round_trip_and_invalid_json() {
         output_directory: Some(folder.path().to_owned()),
         use_source_directory: false,
         threads: 8,
-        video_bitrate_kbps: 49_851,
-        open_folder_after_conversion: true,
+        video_bitrate_kbps: 49_900,
         gpu_encoding: false,
         gpu_decoding: true,
         keep_logs: true,
@@ -385,16 +320,16 @@ fn settings_round_trip_and_invalid_json() {
     custom.save(&path).unwrap();
     let round_trip = Settings::load(&path);
     assert_eq!(round_trip.threads, 8);
-    assert_eq!(round_trip.video_bitrate_kbps, 49_851);
+    assert_eq!(round_trip.video_bitrate_kbps, 49_900);
     assert_eq!(round_trip.output_directory, custom.output_directory);
     assert!(!round_trip.use_source_directory);
     assert!(round_trip.keep_logs);
     assert!(!round_trip.gpu_encoding && round_trip.gpu_decoding);
     assert!(matches!(round_trip.theme, upflow_engine::Theme::Dark));
     fs::write(&path, r#"{"threads":8,"theme":"dark"}"#).unwrap();
-    assert_eq!(Settings::load(&path).video_bitrate_kbps, 16_617);
+    assert_eq!(Settings::load(&path).video_bitrate_kbps, 16_600);
     fs::write(&path, r#"{"threads":8,"videoBitrateKbps":100001}"#).unwrap();
-    assert_eq!(Settings::load(&path).video_bitrate_kbps, 99_702);
+    assert_eq!(Settings::load(&path).video_bitrate_kbps, 49_900);
     assert_eq!(Settings::load(&path).threads, 8);
     let invalid = Settings {
         video_bitrate_kbps: 100_001,
@@ -630,7 +565,7 @@ async fn cfr_1080p60_against_reference_flags() {
             "-preset",
             "faster",
             "-b:v",
-            "16617k",
+            "16600k",
             "-profile:v",
             "high",
             "-level:v",

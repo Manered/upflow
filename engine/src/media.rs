@@ -60,42 +60,6 @@ pub struct FrameSize {
     pub height: u32,
 }
 
-impl FrameSize {
-    const SUPPORTED: [Self; 3] = [
-        Self {
-            width: 1920,
-            height: 1080,
-        },
-        Self {
-            width: 1080,
-            height: 1920,
-        },
-        Self {
-            width: 1080,
-            height: 1080,
-        },
-    ];
-
-    pub(crate) fn is_supported(self) -> bool {
-        Self::SUPPORTED.contains(&self)
-    }
-
-    fn recommended(self, display_ratio: f64) -> Option<Self> {
-        if self.is_supported() {
-            return None;
-        }
-        // At 4:3 and 3:4 the square and oriented frames use the same area for the picture.
-        let [landscape, portrait, square] = Self::SUPPORTED;
-        Some(if display_ratio >= 4.0 / 3.0 {
-            landscape
-        } else if display_ratio <= 3.0 / 4.0 {
-            portrait
-        } else {
-            square
-        })
-    }
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Media {
@@ -103,7 +67,6 @@ pub struct Media {
     pub name: String,
     pub width: u32,
     pub height: u32,
-    pub suggested_frame_size: Option<FrameSize>,
     pub fps: f64,
     pub duration: f64,
     pub size: u64,
@@ -223,18 +186,6 @@ pub(crate) async fn probe(
             ))
         }
     };
-    let sample_ratio = video
-        .sample_aspect_ratio
-        .as_deref()
-        .and_then(|ratio| ratio.split_once(':'))
-        .and_then(|(num, den)| Some(positive(Some(num))? / positive(Some(den))?))
-        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
-        .unwrap_or(1.0);
-    let frame_size = FrameSize {
-        width: video.width,
-        height: video.height,
-    };
-    let display_ratio = sample_ratio * f64::from(video.width) / f64::from(video.height);
     Ok(Media {
         path: path.to_owned(),
         name: path
@@ -244,7 +195,6 @@ pub(crate) async fn probe(
             .into_owned(),
         width: video.width,
         height: video.height,
-        suggested_frame_size: frame_size.recommended(display_ratio),
         fps: frame_rate,
         duration,
         size: meta.len(),
@@ -271,131 +221,6 @@ pub(crate) async fn probe(
     })
 }
 
-pub(crate) async fn verify_reordered_timestamps(
-    media: &Media,
-    tools: &Tools,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    if media.has_b_frames == 0 {
-        return Ok(());
-    }
-
-    #[derive(Deserialize)]
-    struct Packet {
-        pts: i64,
-        dts: i64,
-    }
-    #[derive(Deserialize)]
-    struct PacketProbe {
-        packets: Vec<Packet>,
-    }
-
-    let output = process::capture(
-        process::command(&tools.ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                LOCAL_FORMATS,
-                "-select_streams",
-            ])
-            .arg(media.video_index.to_string())
-            .args(["-show_entries", "packet=pts,dts", "-of", "json", "-i"])
-            .arg(&media.path),
-        cancel,
-    )
-    .await?;
-    if !output.status.success() {
-        return Err(ffmpeg_error(
-            &String::from_utf8_lossy(&output.stderr),
-            "invalidOutput",
-            "Could not check the exported frame timing.",
-        ));
-    }
-    let data: PacketProbe = serde_json::from_slice(&output.stdout).map_err(|e| {
-        Error::new(
-            "invalidOutput",
-            "Could not read the exported frame timing.",
-            e,
-        )
-    })?;
-
-    // Reordered frames need different presentation offsets. Some Windows
-    // drivers emit B-frames but assign every packet the same offset.
-    if let Some((first, rest)) = data.packets.split_first() {
-        let offset = i128::from(first.pts) - i128::from(first.dts);
-        if rest
-            .iter()
-            .any(|packet| i128::from(packet.pts) - i128::from(packet.dts) != offset)
-        {
-            return Ok(());
-        }
-    }
-    Err(Error::new(
-        "invalidFrameTiming",
-        "GPU encoding produced frames with incorrect playback timing.",
-        "",
-    ))
-}
-
-pub(crate) async fn encoder_time_base(
-    media: &Media,
-    tools: &Tools,
-    cancel: &CancellationToken,
-) -> Result<&'static str, Error> {
-    if media.fps != 60.0 || media.max_fps != 60.0 {
-        return Ok("demux");
-    }
-    let ticks_per_frame = media.time_base.split_once('/').and_then(|(num, den)| {
-        let divisor = num.parse::<i64>().ok()?.checked_mul(60)?;
-        let ticks = den.parse::<i64>().ok()?;
-        (divisor > 0 && ticks >= divisor && ticks % divisor == 0).then(|| ticks / divisor)
-    });
-    let Some(ticks_per_frame) = ticks_per_frame else {
-        return Ok("demux");
-    };
-
-    // Match the reference's 60 fps SPS timing only if rounding cannot shift a frame.
-    let result = process::capture(
-        process::command(&tools.ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                LOCAL_FORMATS,
-                "-select_streams",
-            ])
-            .arg(media.video_index.to_string())
-            .args([
-                "-show_packets",
-                "-show_entries",
-                "packet=pts",
-                "-of",
-                "csv=p=0",
-                "-i",
-            ])
-            .arg(&media.path),
-        cancel,
-    )
-    .await;
-    let output = match result {
-        Ok(output) if output.status.success() => output.stdout,
-        Err(error) if error.code == "cancelled" => return Err(error),
-        _ => return Ok("demux"),
-    };
-    let pts = String::from_utf8_lossy(&output);
-    let on_grid = !pts.is_empty()
-        && pts.lines().all(|line| {
-            line.parse::<i64>()
-                .is_ok_and(|ticks| ticks % ticks_per_frame == 0)
-        });
-    Ok(if on_grid { "1:60" } else { "demux" })
-}
-
 fn parse<T: std::str::FromStr>(value: Option<&str>) -> Option<T> {
     value?.parse().ok()
 }
@@ -410,17 +235,16 @@ pub async fn inspect(
     if media.already_patched {
         return Ok(media);
     }
-    if media.suggested_frame_size.is_none() {
-        crate::encode::level_for(
-            FrameSize {
-                width: media.width,
-                height: media.height,
-            },
-            media.max_fps,
-            crate::settings::DEFAULT_VIDEO_BITRATE_KBPS,
-        )?;
-    }
-    // Catch missing decoders and inputs whose headers probe but whose frames cannot decode.
+    // fail early on sizes and frame rates h264 can't encode
+    crate::level::level_for(
+        FrameSize {
+            width: media.width,
+            height: media.height,
+        },
+        media.max_fps,
+        crate::settings::DEFAULT_VIDEO_BITRATE_KBPS,
+    )?;
+    // catch missing decoders and files whose headers probe fine but whose frames won't decode
     let result = process::capture(
         process::command(&tools.ffmpeg)
             .args([

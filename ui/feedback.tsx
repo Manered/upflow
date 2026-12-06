@@ -2,7 +2,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { Check, CircleAlert, Copy, Info, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { type JobLog, type Notify } from "./queue";
-import { Button } from "./ui";
+import { Button, closeAndFocus } from "./components";
 
 type Toast = {
   id: number;
@@ -160,11 +160,7 @@ export function LogDialog({
         <Dialog.Overlay className="modal-overlay" />
         <Dialog.Content
           className="modal log-modal"
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            returnFocus();
-            onClose();
-          }}
+          onCloseAutoFocus={closeAndFocus(onClose, returnFocus)}
         >
           <div className="modal-header">
             <div className="modal-heading">

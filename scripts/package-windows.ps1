@@ -55,6 +55,7 @@ foreach ($required in @(
     "bin\ffprobe.exe",
     "licenses\COPYING.GPLv2",
     "licenses\x264-GPL-2.0.txt",
+    "licenses\AMD-AMF.txt",
     "licenses\media-build.txt",
     "source\build-media-tools.sh"
 )) {
@@ -63,7 +64,7 @@ foreach ($required in @(
     }
 }
 
-foreach ($archive in @("ffmpeg-*.tar.gz", "x264-*.tar.gz", "nv-codec-headers-*.tar.gz")) {
+foreach ($archive in @("ffmpeg-*.tar.gz", "x264-*.tar.gz", "nv-codec-headers-*.tar.gz", "amf-headers-*.tar.gz")) {
     $files = @(Get-ChildItem (Join-Path $MediaTools "source") -File -Filter $archive)
     if ($files.Count -ne 1) {
         throw "Expected one source archive matching $archive. Rebuild the tools with scripts/build-media-tools.sh."
@@ -74,6 +75,10 @@ $ffmpeg = Join-Path $MediaTools "bin\ffmpeg.exe"
 $ffprobe = Join-Path $MediaTools "bin\ffprobe.exe"
 Assert-X64Executable $ffmpeg
 Assert-X64Executable $ffprobe
+$encoders = & $ffmpeg -hide_banner -encoders
+if ($LASTEXITCODE -ne 0 -or -not ($encoders -match '^\s*V\S*\s+h264_amf\s')) {
+    throw "FFmpeg is missing the AMD H.264 encoder. Rebuild the tools with scripts/build-media-tools.sh."
+}
 
 Push-Location -LiteralPath $repositoryRoot
 try {
@@ -107,6 +112,7 @@ try {
                 $buildTarget
         }
         Copy-Item -LiteralPath (Join-Path $repositoryRoot "README.md") -Destination $applicationDirectory
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot "shell\icons\icon.ico") -Destination $applicationDirectory
 
         $archivePath = Join-Path $outputDirectoryPath "Upflow-$version-win-x64-portable.zip"
         Compress-Archive -LiteralPath $applicationDirectory -DestinationPath $archivePath -Force

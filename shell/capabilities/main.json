@@ -4,6 +4,7 @@
   "description": "Native dialogs and controls for the main window.",
   "windows": ["main"],
   "permissions": [
+    "core:app:allow-version",
     "core:event:default",
     "core:window:allow-close",
     "core:window:allow-minimize",
@@ -12,6 +13,7 @@
     "core:window:allow-show",
     "core:window:allow-set-progress-bar",
     "core:window:allow-start-dragging",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "notification:default"
   ]
 }

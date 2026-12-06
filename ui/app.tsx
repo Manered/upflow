@@ -1,40 +1,32 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tooltip from "@radix-ui/react-tooltip";
+import { getVersion } from "@tauri-apps/api/app";
 import { ProgressBarStatus } from "@tauri-apps/api/window";
 import {
   ArrowRight,
-  ArrowUpRight,
   FolderOpen,
   Info,
-  Minus,
   Play,
   Plus,
   RotateCcw,
   Settings2,
   Square,
-  SquaresSubtract,
   Terminal,
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fileLabel, remainingLabel, sizeLabel } from "./format";
-import { desktop, defaults, failure, windowApi, type Settings } from "./native";
+import { desktop, defaults, failure, windowApi, type Settings } from "./api";
 import { ExportDetails } from "./export-details";
 import { LogDialog, Notifications, useNotifications } from "./feedback";
-import { isFinished, matchesFrameSize, needsFrameSize, useQueue, type Job } from "./queue";
+import { ExtractScreen } from "./extract";
+import { Home } from "./home";
+import { Titlebar } from "./titlebar";
+import { isFinished, jobBitrate, useQueue, type Job } from "./queue";
 import { QueueRow } from "./queue-row";
-import { ResolutionDialog } from "./resolution-dialog";
 import { SettingsDialog } from "./settings-dialog";
-import { Button, Hint } from "./ui";
-
-const homeHeadlines = [
-  "Patch your TikToks with upflow",
-  "Get your clips ready for TikTok",
-  "Give your clips a cleaner upload",
-  "Bypass TikTok re-encoding with upflow",
-  "Bypass TikTok compression with upflow",
-];
+import { Button, Hint } from "./components";
 
 export function App() {
   const { toasts, notify, dismiss } = useNotifications();
@@ -48,8 +40,12 @@ export function App() {
   const [maximized, setMaximized] = useState(false);
   const [picking, setPicking] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
+  const [toolsMissing, setToolsMissing] = useState(false);
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const pickerOpen = useRef(false);
   const modalOpenRef = useRef(false);
+  const toolsMissingRef = useRef(false);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const convertButton = useRef<HTMLButtonElement>(null);
 
@@ -58,12 +54,9 @@ export function App() {
     ({ status }) => status === "pending" || status === "checking" || status === "ready",
   ).length;
   const inspecting = queue.jobs.some(({ status }) => status === "pending" || status === "checking");
-  const resolutionJob = !queue.running && !inspecting && !picking && !settingsOpen && !logId && !detailsId && !closePrompt
-    ? queue.jobs.find(needsFrameSize)
-    : undefined;
-  const resolution = resolutionJob?.media?.suggestedFrameSize;
-  const modalOpen = !!(settingsOpen || logId || detailsId || closePrompt || resolution);
+  const modalOpen = !!(settingsOpen || logId || detailsId || closePrompt);
   modalOpenRef.current = modalOpen;
+  toolsMissingRef.current = toolsMissing;
 
   function windowAction(action: Promise<unknown>) {
     void action.catch((error: unknown) => notify(failure(error).message, "error"));
@@ -96,7 +89,7 @@ export function App() {
     }
   }
 
-  // Keep event listeners registered once while giving them the latest callbacks.
+  // register the listeners once and hand them the latest callbacks through a ref
   const handlers = useRef({
     update: queue.onUpdate,
     inspect: queue.inspectPending,
@@ -112,7 +105,7 @@ export function App() {
     const update = desktop.onUpdate((value) => handlers.current.update(value));
     const close = desktop.onCloseRequest(() => handlers.current.closeRequested());
     const drag = windowApi.onDragDropEvent(({ payload }) => {
-      const allowed = !modalOpenRef.current && !pickerOpen.current;
+      const allowed = !modalOpenRef.current && !pickerOpen.current && !toolsMissingRef.current;
       setDragging(allowed && (payload.type === "enter" || payload.type === "over"));
       if (allowed && payload.type === "drop") handlers.current.add(payload.paths);
     });
@@ -170,6 +163,16 @@ export function App() {
     return () => color.removeEventListener("change", apply);
   }, [settings.theme]);
 
+  useEffect(() => {
+    void getVersion().then(setVersion).catch(() => {});
+    void desktop.toolsMissing().then(setToolsMissing).catch(() => {});
+    void desktop.latestRelease().then((release) => {
+      if (release && localStorage.getItem("upflow.update.dismissed") !== release.version) {
+        setUpdateVersion(release.version);
+      }
+    }).catch(() => {});
+  }, []);
+
   const { running, batchProgress } = queue;
   useEffect(() => {
     if (!connected) return;
@@ -179,9 +182,23 @@ export function App() {
     void windowApi.setProgressBar({ status, progress: batchProgress ?? 0 }).catch(() => {});
   }, [connected, running, batchProgress]);
 
+  function dismissUpdate() {
+    if (updateVersion) {
+      try {
+        localStorage.setItem("upflow.update.dismissed", updateVersion);
+      } catch {
+        // if this fails the banner just comes back next launch, probably fine
+      }
+    }
+    setUpdateVersion(null);
+  }
+
   function saveSettings(value: Settings) {
     setSettings(value);
-    if (value.ffmpegPath !== settings.ffmpegPath) queue.recheck();
+    if (value.ffmpegPath !== settings.ffmpegPath) {
+      queue.recheck();
+      void desktop.toolsMissing().then(setToolsMissing).catch(() => {});
+    }
   }
 
   async function copy(value: string, message: string) {
@@ -195,10 +212,12 @@ export function App() {
 
   const queued = queue.jobs.filter((item) => !isFinished(item));
   const finished = queue.jobs.filter(isFinished);
-  const estimate = queue.running || inspecting ? 0 : queued.reduce((bytes, { media, status }) => {
-    if (!media || status === "alreadyPatched") return bytes;
-    const audioKbps = media.audioCodec ? 160 : 0;
-    return bytes + (settings.videoBitrateKbps + audioKbps) * 125 * media.duration;
+  const estimate = queue.running || inspecting ? 0 : queued.reduce((bytes, item) => {
+    if (!item.media || item.status === "alreadyPatched") return bytes;
+    const bitrate = jobBitrate(item);
+    if (!bitrate) return bytes;
+    const audioKbps = item.media.audioCodec ? 160 : 0;
+    return bytes + (bitrate + audioKbps) * 125 * item.media.duration;
   }, 0);
   const logTrigger = useRef<HTMLElement | null>(null);
   const logJob = queue.jobs.find(({ id }) => id === logId);
@@ -209,7 +228,12 @@ export function App() {
     const hasLogs = item.status === "encoding" || queue.logs.current.has(item.id);
     const output = item.output;
     return (
-      <QueueRow key={item.id} item={item}>
+      <QueueRow
+        key={item.id}
+        item={item}
+        eta={item.status === "encoding" ? queue.jobEta : undefined}
+        onBitrateChange={(bitrate) => queue.setBitrate(item.id, bitrate)}
+      >
         {item.issue && ["outputDirectory", "permissionDenied", "diskFull"].includes(item.issue.code) && (
           <Hint label="Output settings">
             <Button
@@ -230,7 +254,7 @@ export function App() {
               disabled={queue.running}
               onClick={() => {
                 queue.retry(item.id);
-                if (item.status === "failed") void queue.start(settings, item.id);
+                if (item.status === "failed") void queue.start(item.id);
               }}
             >
               <RotateCcw />
@@ -306,117 +330,83 @@ export function App() {
   return (
     <Tooltip.Provider delayDuration={480} skipDelayDuration={100}>
       <div className="app">
-        <header className="titlebar" data-tauri-drag-region>
-          <div className="brand" data-tauri-drag-region>
-            <ArrowUpRight />
-            <span>upflow</span>
-          </div>
-          <div className="window-actions">
-            <Hint label="Settings">
-              <Button
-                ref={settingsButton}
-                variant="icon"
-                className="settings-button"
-                aria-label="Settings"
-                disabled={queue.running || picking}
-                onClick={() => setSettingsOpen("general")}
-              >
-                <Settings2 />
-              </Button>
-            </Hint>
-            <div className="caption-controls">
-              <button
-                className="caption-button"
-                aria-label="Minimize"
-                onClick={() => windowAction(windowApi.minimize())}
-              >
-                <Minus />
-              </button>
-              <button
-                className="caption-button"
-                aria-label={maximized ? "Restore window" : "Maximize"}
-                onClick={() => windowAction(windowApi.toggleMaximize())}
-              >
-                {maximized ? <SquaresSubtract /> : <Square />}
-              </button>
-              <button
-                className="caption-button"
-                aria-label="Close window"
-                onClick={() => windowAction(windowApi.close())}
-              >
-                <X />
-              </button>
-            </div>
-          </div>
-        </header>
+        <Titlebar
+          version={version}
+          settingsDisabled={queue.running || picking || toolsMissing}
+          onSettings={() => setSettingsOpen("general")}
+          settingsButton={settingsButton}
+          maximized={maximized}
+          onAction={windowAction}
+        />
 
-        <main className={queue.jobs.length ? "workspace" : "workspace is-empty"}>
-          <div className="content">
-            {queue.jobs.length === 0 ? (
-              <>
-                <h1 className="home-headline" aria-label={homeHeadlines[0]}>
-                  {homeHeadlines.map((headline, index) => (
-                    <span
-                      key={headline}
-                      aria-hidden="true"
-                      style={{ "--phrase-offset": index } as CSSProperties}
-                    >
-                      {headline}
-                    </span>
-                  ))}
-                </h1>
-                <button
-                  className={`drop-zone ${dragging ? "is-dragging" : ""}`}
-                  disabled={picking}
-                  onClick={() => void pickVideos()}
-                  aria-label="Browse for videos"
-                >
-                  <span className="upload-icon">
-                    <Upload />
-                  </span>
-                  <strong>{dragging ? "Release to add videos" : "Drop videos here"}</strong>
-                  <span className="drop-hint">or browse files</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <section aria-labelledby="queued-title" className="queue-section">
-                  <div className="queue-heading">
-                    <h1 id="queued-title">
-                      Queued <span className="queue-count">{queued.length}</span>
-                    </h1>
-                    <Button className="compact" onClick={() => void pickVideos()} disabled={picking}>
-                      <Plus />
-                      Add files
-                    </Button>
-                  </div>
-                  {dragging && (
-                    <div className="drop-target">
-                      <Upload />
-                      Release to add to queue
-                    </div>
-                  )}
-                  {queued.length ? (
-                    <ul className="queue-list">{queued.map(renderQueueRow)}</ul>
-                  ) : (
-                    !dragging && <p className="queue-empty">No files queued</p>
-                  )}
-                </section>
-                {finished.length > 0 && (
-                  <section aria-labelledby="finished-title" className="queue-section">
-                    <div className="queue-heading">
-                      <h2 id="finished-title">
-                        Finished <span className="queue-count">{finished.length}</span>
-                      </h2>
-                      <Button variant="ghost" className="compact" onClick={queue.clearFinished}>
-                        Clear finished
-                      </Button>
-                    </div>
-                    <ul className="queue-list">{finished.map(renderQueueRow)}</ul>
-                  </section>
+        {updateVersion && !toolsMissing && (
+          <div className="update-banner">
+            <span className="update-text">upflow {updateVersion} is out</span>
+            <Button
+              variant="ghost"
+              className="compact"
+              onClick={() => windowAction(desktop.openUrl("https://github.com/Manered/upflow/releases/latest"))}
+            >
+              Get it
+            </Button>
+            <Button variant="icon" aria-label="Dismiss update" onClick={dismissUpdate}>
+              <X />
+            </Button>
+          </div>
+        )}
+
+        {toolsMissing ? (
+          <ExtractScreen />
+        ) : (
+          <>
+            <main className={queue.jobs.length ? "workspace" : "workspace is-empty"}>
+              <div className="content">
+                {queue.jobs.length === 0 ? (
+                  <Home
+                    dragging={dragging}
+                    picking={picking}
+                    onBrowse={() => void pickVideos()}
+                    onLink={(url) => windowAction(desktop.openUrl(url))}
+                  />
+                ) : (
+                  <>
+                    <section aria-labelledby="queued-title" className="queue-section">
+                      <div className="queue-heading">
+                        <h1 id="queued-title">
+                          Queued <span className="queue-count">{queued.length}</span>
+                        </h1>
+                        <Button className="compact" onClick={() => void pickVideos()} disabled={picking}>
+                          <Plus />
+                          Add files
+                        </Button>
+                      </div>
+                      {dragging && (
+                        <div className="drop-target">
+                          <Upload />
+                          Release to add to queue
+                        </div>
+                      )}
+                      {queued.length ? (
+                        <ul className="queue-list">{queued.map(renderQueueRow)}</ul>
+                      ) : (
+                        !dragging && <p className="queue-empty">No files queued</p>
+                      )}
+                    </section>
+                    {finished.length > 0 && (
+                      <section aria-labelledby="finished-title" className="queue-section">
+                        <div className="queue-heading">
+                          <h2 id="finished-title">
+                            Finished <span className="queue-count">{finished.length}</span>
+                          </h2>
+                          <Button variant="ghost" className="compact" onClick={queue.clearFinished}>
+                            Clear finished
+                          </Button>
+                        </div>
+                        <ul className="queue-list">{finished.map(renderQueueRow)}</ul>
+                      </section>
+                    )}
+                  </>
                 )}
-              </>
-            )}
           </div>
         </main>
 
@@ -447,8 +437,8 @@ export function App() {
                 <Button
                   ref={convertButton}
                   variant="primary"
-                  disabled={!pendingCount || !connected || inspecting || Boolean(resolutionJob)}
-                  onClick={() => void queue.start(settings)}
+                  disabled={!pendingCount || !connected || inspecting}
+                  onClick={() => void queue.start()}
                 >
                   {pendingCount > 1 ? `Convert ${pendingCount} files` : "Convert"}
                   <ArrowRight />
@@ -457,6 +447,8 @@ export function App() {
             </div>
           </div>
         </footer>
+          </>
+        )}
 
         <Notifications toasts={toasts} dismiss={dismiss} />
         {settingsOpen && (
@@ -490,21 +482,6 @@ export function App() {
               logTrigger.current = null;
             }}
             onCopy={(value) => void copy(value, "Logs copied.")}
-          />
-        )}
-        {resolutionJob?.media && resolution && (
-          <ResolutionDialog
-            key={resolutionJob.id}
-            media={resolutionJob.media}
-            suggested={resolution}
-            matching={queue.jobs.filter((job) => matchesFrameSize(resolutionJob, job)).length}
-            onChoose={(size, all) => {
-              queue.chooseFrameSize(resolutionJob.id, size, all);
-              const remaining = queue.jobs.some((job) =>
-                job.id !== resolutionJob.id && needsFrameSize(job) && (!all || !matchesFrameSize(resolutionJob, job)),
-              );
-              if (!remaining) requestAnimationFrame(() => convertButton.current?.focus());
-            }}
           />
         )}
         <Dialog.Root open={closePrompt} onOpenChange={setClosePrompt}>

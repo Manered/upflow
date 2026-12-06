@@ -1,21 +1,83 @@
-import { Check, CircleAlert, CircleSlash, FileVideo, LoaderCircle } from "lucide-react";
+import * as Select from "@radix-ui/react-select";
+import { Check, ChevronDown, CircleAlert, CircleSlash, FileVideo, LoaderCircle } from "lucide-react";
 import type { ReactNode } from "react";
-import { fileLabel, fpsLabel, frameSizeLabel, sizeLabel, timeLabel } from "./format";
-import type { Job } from "./queue";
-import { Hint } from "./ui";
+import { fileLabel, fpsLabel, frameSizeLabel, remainingLabel, sizeLabel, timeLabel } from "./format";
+import { bitrateMbps, bitrateOptionsKbps, recommendedBitrateKbps, type Media } from "./api";
+import { isFinished, jobBitrate, type Job } from "./queue";
+import { Hint } from "./components";
 
-export function QueueRow({ item, children }: { item: Job; children: ReactNode }) {
+// what one file costs on disk at its bitrate, before converting
+function exportEstimate(item: Job): number | null {
+  if (!item.media || isFinished(item) || item.status === "alreadyPatched") return null;
+  const bitrate = jobBitrate(item);
+  if (!bitrate) return null;
+  const audioKbps = item.media.audioCodec ? 160 : 0;
+  return (bitrate + audioKbps) * 125 * item.media.duration;
+}
+
+function BitrateChip({ job, media, onChange }: {
+  job: Job;
+  media: Media;
+  onChange: (bitrate: number | null) => void;
+}) {
+  const auto = recommendedBitrateKbps(media);
+  const effective = job.bitrateOverride ?? auto;
+  return (
+    <Select.Root
+      value={job.bitrateOverride === undefined ? "auto" : String(job.bitrateOverride)}
+      onValueChange={(value) => onChange(value === "auto" ? null : Number(value))}
+    >
+      <Select.Trigger
+        className="bitrate-chip"
+        aria-label={`Bitrate for ${media.name}`}
+        disabled={job.status === "encoding"}
+      >
+        <Select.Value>{bitrateMbps(effective)} Mbps</Select.Value>
+        <Select.Icon asChild><ChevronDown /></Select.Icon>
+      </Select.Trigger>
+      <Select.Portal>
+        <Select.Content
+          className="bitrate-menu"
+          position="popper"
+          sideOffset={6}
+          collisionPadding={10}
+        >
+          <Select.Viewport className="bitrate-options">
+            <Select.Item value="auto" className="bitrate-option">
+              <Select.ItemText>Auto ({bitrateMbps(auto)} Mbps)</Select.ItemText>
+              <Select.ItemIndicator asChild><Check /></Select.ItemIndicator>
+            </Select.Item>
+            {bitrateOptionsKbps.map((kbps) => (
+              <Select.Item key={kbps} value={String(kbps)} className="bitrate-option">
+                <Select.ItemText>{bitrateMbps(kbps)} Mbps</Select.ItemText>
+                <Select.ItemIndicator asChild><Check /></Select.ItemIndicator>
+              </Select.Item>
+            ))}
+          </Select.Viewport>
+        </Select.Content>
+      </Select.Portal>
+    </Select.Root>
+  );
+}
+
+export function QueueRow({ item, onBitrateChange, eta, children }: {
+  item: Job;
+  onBitrateChange?: (bitrate: number | null) => void;
+  eta?: number | null;
+  children: ReactNode;
+}) {
   const encoding = item.status === "encoding";
   const progress = encoding ? item.progress : undefined;
   const name = item.output?.name ?? item.media?.name ?? fileLabel(item.path);
   const metadata = item.media
-    ? [frameSizeLabel(item.frameSize ?? item.media), fpsLabel(item.media.fps), timeLabel(item.media.duration)]
+    ? [frameSizeLabel(item.media), fpsLabel(item.media.fps), timeLabel(item.media.duration)]
     : [];
   if (item.output) metadata.push(sizeLabel(item.output.size));
   const checking = item.status === "pending" || item.status === "checking";
   const status = item.status === "pending" ? "Waiting to check file" : "Checking file";
   const phase = item.finalizing ? "Finishing" : "Converting";
   const percent = item.finalizing ? 100 : Math.floor(progress?.percent ?? 0);
+  const estimate = exportEstimate(item);
 
   const audio = item.media;
   let notice: string | undefined;
@@ -75,6 +137,24 @@ export function QueueRow({ item, children }: { item: Job; children: ReactNode })
                 {metadata.map((value) => (
                   <span key={value}>{value}</span>
                 ))}
+                {estimate !== null && (
+                  <>
+                    <span className="bitrate-separator" aria-hidden="true" />
+                    <span className="row-estimate" title="Estimated export size">
+                      {sizeLabel(estimate)}
+                    </span>
+                  </>
+                )}
+                {item.media && !isFinished(item) && item.status !== "alreadyPatched" && onBitrateChange && (
+                  <>
+                    <span className="bitrate-separator" aria-hidden="true" />
+                    <BitrateChip
+                      job={item}
+                      media={item.media}
+                      onChange={onBitrateChange}
+                    />
+                  </>
+                )}
               </div>
             ) : (
               checking && (
@@ -85,13 +165,6 @@ export function QueueRow({ item, children }: { item: Job; children: ReactNode })
                 </div>
               )
             )}
-            {item.status === "needsResolution" && (
-              <Hint label="Frame size needs a choice">
-                <span className="file-status" tabIndex={0} role="img" aria-label="Frame size needs a choice">
-                  <CircleAlert />
-                </span>
-              </Hint>
-            )}
           </div>
         </div>
         <div className="row-actions">{children}</div>
@@ -101,7 +174,15 @@ export function QueueRow({ item, children }: { item: Job; children: ReactNode })
       {encoding && (
         <div className="row-progress">
           <div className="progress-timing">
-            <span>{phase}</span>
+            <span>
+              {phase}
+              {!item.finalizing && eta != null && (
+                <>
+                  <span className="bitrate-separator" aria-hidden="true" />
+                  <span>{remainingLabel(eta)} left</span>
+                </>
+              )}
+            </span>
             {(progress || item.finalizing) && <strong>{percent}%</strong>}
           </div>
           <progress

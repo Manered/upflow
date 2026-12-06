@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from an MSYS2 UCRT64 shell. The extracted source archives are the build inputs.
+# run from an msys2 ucrt64 shell, the extracted source archives are the build inputs
 set -euo pipefail
 
 if [[ ${MSYSTEM:-} != UCRT64 ]]; then
@@ -20,6 +20,8 @@ ffmpeg_tag_object=eefb3654c445a9004712036be4ffb01a68b2c3e1
 x264_commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 nv_headers_tag=n12.1.14.0
 nv_headers_commit=1889e62e2d35ff7aa9baca2bceb14f053785e6f1
+amf_tag=v1.4.35
+amf_commit=ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
 
 for tool in git gcc make nasm pkg-config tar gzip objdump; do
   command -v "$tool" >/dev/null
@@ -31,7 +33,8 @@ mkdir -p \
   "$stage_directory/source" \
   "$work_directory/ffmpeg" \
   "$work_directory/x264" \
-  "$work_directory/nv-codec-headers"
+  "$work_directory/nv-codec-headers" \
+  "$work_directory/amf"
 
 git init -q "$work_directory/ffmpeg-git"
 git -C "$work_directory/ffmpeg-git" fetch \
@@ -61,6 +64,15 @@ git -C "$work_directory/nv-codec-headers-git" archive --format=tar "$nv_headers_
 tar -xzf "$stage_directory/source/nv-codec-headers-$nv_headers_tag.tar.gz" -C "$work_directory/nv-codec-headers"
 make -C "$work_directory/nv-codec-headers" PREFIX="$install_prefix" install
 
+git init -q "$work_directory/amf-git"
+git -C "$work_directory/amf-git" fetch \
+  --depth=1 https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git "refs/tags/$amf_tag"
+[[ "$(git -C "$work_directory/amf-git" rev-parse 'FETCH_HEAD^{commit}')" == "$amf_commit" ]]
+git -C "$work_directory/amf-git" archive --format=tar "$amf_commit" LICENSE.txt amf/public/include \
+  | gzip -n > "$stage_directory/source/amf-headers-$amf_tag.tar.gz"
+tar -xzf "$stage_directory/source/amf-headers-$amf_tag.tar.gz" -C "$work_directory/amf"
+cp -R "$work_directory/amf/amf/public/include" "$install_prefix/include/AMF"
+
 (
   cd "$work_directory/x264"
   ./configure \
@@ -85,6 +97,7 @@ make -C "$work_directory/nv-codec-headers" PREFIX="$install_prefix" install
     --enable-ffnvcodec \
     --enable-nvdec \
     --enable-nvenc \
+    --enable-amf \
     --enable-d3d11va \
     --enable-mediafoundation \
     --disable-network \
@@ -94,6 +107,7 @@ make -C "$work_directory/nv-codec-headers" PREFIX="$install_prefix" install
     --disable-debug \
     --disable-ffplay \
     --pkg-config-flags=--static \
+    --extra-cflags="-I$install_prefix/include" \
     --extra-ldflags=-static
   make -j"$jobs" ffmpeg.exe ffprobe.exe
   cp ffmpeg.exe ffprobe.exe "$stage_directory/bin/"
@@ -101,7 +115,7 @@ make -C "$work_directory/nv-codec-headers" PREFIX="$install_prefix" install
 
 for tool in "$stage_directory/bin/"*.exe; do
   objdump -f "$tool" | awk '/file format pei-x86-64/{found=1} END {exit !found}'
-  # The portable distribution relies only on DLLs supplied with Windows.
+  # the portable distribution relies only on dlls that ship with windows
   if objdump -p "$tool" | awk '/DLL Name:/{print tolower($NF)}' | grep -Eq '^lib(winpthread|gcc|stdc\+\+)'; then
     echo "Unexpected MinGW runtime dependency in $(basename "$tool")." >&2
     exit 1
@@ -110,25 +124,27 @@ done
 
 cp "$work_directory/ffmpeg"/COPYING.* "$stage_directory/licenses/"
 cp "$work_directory/x264/COPYING" "$stage_directory/licenses/x264-GPL-2.0.txt"
-# The header files carry their license notices and are included in full in the source archive.
+cp "$work_directory/amf/LICENSE.txt" "$stage_directory/licenses/AMD-AMF.txt"
+# the headers carry their license notices and ship in full in the source archive
 cp "$repository_root/scripts/build-media-tools.sh" "$stage_directory/source/"
 {
-  printf 'FFmpeg tag: %s (%s)\nx264 commit: %s\nnv-codec-headers tag: %s (%s)\n\n' \
-    "$ffmpeg_tag" "$ffmpeg_tag_object" "$x264_commit" "$nv_headers_tag" "$nv_headers_commit"
+  printf 'FFmpeg tag: %s (%s)\nx264 commit: %s\nnv-codec-headers tag: %s (%s)\nAMF headers tag: %s (%s)\n\n' \
+    "$ffmpeg_tag" "$ffmpeg_tag_object" "$x264_commit" "$nv_headers_tag" "$nv_headers_commit" \
+    "$amf_tag" "$amf_commit"
   gcc --version
   nasm -v
   "$stage_directory/bin/ffmpeg.exe" -version
   "$stage_directory/bin/ffprobe.exe" -version
 } > "$stage_directory/licenses/media-build.txt"
 
-# Check support without assuming the build machine has a GPU.
+# check support without assuming the build machine has a gpu
 encoders="$("$stage_directory/bin/ffmpeg.exe" -hide_banner -encoders)"
-awk '$2 == "h264_nvenc" { nv = 1 } $2 == "h264_mf" { mf = 1 } END { exit !(nv && mf) }' <<< "$encoders"
+awk '$2 == "h264_nvenc" { nv = 1 } $2 == "h264_amf" { amf = 1 } $2 == "h264_mf" { mf = 1 } END { exit !(nv && amf && mf) }' <<< "$encoders"
 "$stage_directory/bin/ffmpeg.exe" -hide_banner -hwaccels | awk '/^d3d11va[[:space:]]*$/ { found = 1 } END { exit !found }'
 "$stage_directory/bin/ffmpeg.exe" -hide_banner -h decoder=hevc \
   | awk '/Supported hardware devices:.*[[:space:]]cuda([[:space:]]|$)/ { found = 1 } END { exit !found }'
 
-# Check that the compiled encoder is present and can actually produce frames.
+# check the compiled encoders are present and can actually produce frames
 "$stage_directory/bin/ffmpeg.exe" -v error -f lavfi -i 'testsrc2=s=64x64:r=25:d=1' \
   -c:v libx264 -f mp4 "$work_directory/check.mp4"
 [[ "$("$stage_directory/bin/ffprobe.exe" -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$work_directory/check.mp4" | tr -d '\r')" == h264 ]]

@@ -15,7 +15,7 @@ pub fn command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command.stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command.creation_flags(0x08000000); // create_no_window
     command
 }
 
@@ -73,16 +73,14 @@ impl ProcessTree {
     fn attach(_: &Child) -> io::Result<Self> {
         Ok(Self)
     }
-}
 
-#[cfg(windows)]
-pub struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
-
-impl ProcessTree {
     pub fn close(self) {}
 }
 
-// The job handle is owned by this object and can be closed from any thread.
+// the job handle is owned here and can be closed from any thread
+#[cfg(windows)]
+pub struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
+
 #[cfg(windows)]
 unsafe impl Send for ProcessTree {}
 
@@ -121,6 +119,8 @@ impl ProcessTree {
             Ok(tree)
         }
     }
+
+    pub fn close(self) {}
 }
 
 #[cfg(windows)]

@@ -1,6 +1,6 @@
-import type { FrameSize } from "./native";
+import { bitrateOptionsKbps } from "./api";
 
-export type SavedVideo = { path: string; frameSize?: FrameSize | null };
+export type SavedVideo = { path: string; bitrate?: number };
 
 const storageKey = "upflow.queue.v1";
 
@@ -14,12 +14,10 @@ export function readQueue(): SavedVideo[] {
       const key = item.path.toLowerCase();
       if (paths.has(key)) return [];
       paths.add(key);
-      const size = item.frameSize;
-      const validSize = (size?.width === 1920 && size.height === 1080)
-        || (size?.width === 1080 && (size.height === 1080 || size.height === 1920));
+      const bitrate = item.bitrate;
       return [{
         path: item.path,
-        frameSize: size === null ? null : validSize ? { width: size.width, height: size.height } : undefined,
+        bitrate: bitrateOptionsKbps.includes(bitrate) ? bitrate : undefined,
       }];
     });
   } catch {

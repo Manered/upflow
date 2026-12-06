@@ -1,14 +1,12 @@
 use crate::{
-    acceleration::{download_format, Acceleration, GpuEncoder},
+    acceleration::{Acceleration, GpuEncoder},
     checkpoint::CheckpointKey,
-    media::{
-        detect_patch, encoder_time_base, null_device, probe, verify_reordered_timestamps,
-        LOCAL_FORMATS,
-    },
+    level::{find_level, level_for},
+    media::{detect_patch, probe},
     mp4,
     output::{deliver, output_directory, validate},
-    process,
     progress::{run_pass, Log, Progress},
+    timing::{encoder_time_base, verify_reordered_timestamps},
     AudioPatch, Error, Event, FrameSize, Media, Output, PassCheckpoint, Settings, Tools,
 };
 use std::{
@@ -17,13 +15,11 @@ use std::{
     time::Instant,
 };
 use tempfile::NamedTempFile;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 pub struct Conversion {
     pub source: PathBuf,
     pub directory: Option<PathBuf>,
-    pub frame_size: Option<FrameSize>,
     pub settings: Settings,
     pub log_directory: PathBuf,
     pub tools: Tools,
@@ -94,13 +90,6 @@ async fn encode(
 ) -> Result<Output, Error> {
     check_cancel(cancel)?;
     job.settings.validate_video_bitrate()?;
-    if job.frame_size.is_some_and(|size| !size.is_supported()) {
-        return Err(Error::new(
-            "unsupportedDimensions",
-            "Choose a supported output frame size.",
-            "",
-        ));
-    }
     let media = probe(&job.source, &job.tools, cancel).await?;
     if detect_patch(&media.path, &media.container).await {
         return Err(Error::new(
@@ -111,14 +100,13 @@ async fn encode(
     }
     check_cancel(cancel)?;
     let bitrate_kbps = job.settings.video_bitrate_kbps;
-    let frame_size = job.frame_size.unwrap_or(FrameSize {
+    let size = FrameSize {
         width: media.width,
         height: media.height,
-    });
-    let level = level_for(frame_size, media.max_fps, bitrate_kbps)?;
-    let gpu_level = find_level(frame_size, media.max_fps, bitrate_kbps, true).unwrap_or(level);
+    };
+    let level = level_for(size, media.max_fps, bitrate_kbps)?;
+    let gpu_level = find_level(size, media.max_fps, bitrate_kbps, true).unwrap_or(level);
     let time_base = encoder_time_base(&media, &job.tools, cancel).await?;
-    let video_filter = job.frame_size.map(fit_filter);
     let directory = output_directory(&job.source, job.directory.as_deref(), &job.settings)
         .expect("absolute video path has a parent")
         .to_owned();
@@ -139,7 +127,7 @@ async fn encode(
                 "Could not write to the output folder.",
             )
         })?;
-    // Reserve room for x264 stats, faststart and a nominal output. Very simple clips can consume less.
+    // leave room for x264 stats and faststart, simple clips usually need less
     let expected = (media.duration * f64::from((bitrate_kbps + 160) * 125) * 1.08) as u64;
     if fs2::available_space(&directory).is_ok_and(|available| available < expected) {
         return Err(Error::new(
@@ -165,14 +153,11 @@ async fn encode(
         level,
         gpu_level,
         time_base,
-        filter: video_filter.as_deref(),
-        filter_threads: resize_threads(&media, job.frame_size, job.settings.threads),
         started,
     };
     let target = ExportTarget {
         path: temp_path,
         directory: work.path(),
-        frame_size,
     };
     let Encoded {
         media: mut output,
@@ -211,7 +196,6 @@ async fn encode(
             validate(
                 &media,
                 &output,
-                frame_size,
                 frames,
                 if gpu { gpu_level } else { level },
                 gpu,
@@ -250,90 +234,12 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
     }
 }
 
-pub(crate) fn level_for(
-    size: FrameSize,
-    max_fps: f64,
-    bitrate_kbps: u32,
-) -> Result<&'static str, Error> {
-    if !size.width.is_multiple_of(2) || !size.height.is_multiple_of(2) {
-        return Err(Error::new(
-            "unsupportedDimensions",
-            "This video needs even width and height for H.264.",
-            "",
-        ));
-    }
-    find_level(size, max_fps, bitrate_kbps, false).ok_or_else(|| {
-        Error::new(
-            "unsupportedDimensions",
-            "This resolution and frame rate exceed H.264 limits.",
-            "",
-        )
-    })
-}
-
-fn find_level(
-    size: FrameSize,
-    max_fps: f64,
-    bitrate_kbps: u32,
-    allow_lower: bool,
-) -> Option<&'static str> {
-    let width = u64::from(size.width.div_ceil(16));
-    let height = u64::from(size.height.div_ceil(16));
-    let frame = width * height;
-    let levels = [
-        ("3.1", 3_600, 108_000, 17_500),
-        ("3.2", 5_120, 216_000, 25_000),
-        ("4.0", 8_192, 245_760, 25_000),
-        ("4.1", 8_192, 245_760, 62_500),
-        ("4.2", 8_704, 522_240, 62_500),
-        ("5.0", 22_080, 589_824, 168_750),
-        ("5.1", 36_864, 983_040, 300_000),
-        ("5.2", 36_864, 2_073_600, 300_000),
-        ("6.0", 139_264, 4_177_920, 300_000),
-        ("6.1", 139_264, 8_355_840, 600_000),
-        ("6.2", 139_264, 16_711_680, 1_000_000),
-    ];
-    // All listed levels have room for at least two reference frames at MaxFS.
-    // The per-dimension limit is sqrt(8 * MaxFS) macroblocks.
-    levels
-        .into_iter()
-        .skip(if allow_lower { 0 } else { 4 })
-        .find(|&(_, max_frame, max_mbps, max_bitrate)| {
-            frame <= max_frame
-                && width.max(height).pow(2) <= 8 * max_frame
-                && frame as f64 * max_fps <= max_mbps as f64
-                && bitrate_kbps <= max_bitrate
-        })
-        .map(|(level, _, _, _)| level)
-}
-
-fn fit_filter(FrameSize { width, height }: FrameSize) -> String {
-    format!(
-        "scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':h='max(2,trunc(min({height},{width}/dar)/2)*2)':flags=lanczos,setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-    )
-}
-
-fn resize_threads(media: &Media, resize: Option<FrameSize>, threads: u16) -> u8 {
-    let standard_4k = matches!((media.width, media.height), (3840, 2160) | (2160, 3840));
-    if threads >= 4
-        && resize.is_some()
-        && standard_4k
-        && media.pixel_format.as_deref() == Some("yuv420p")
-    {
-        4
-    } else {
-        1
-    }
-}
-
 struct Encoder<'a> {
     job: &'a Conversion,
     media: &'a Media,
     level: &'static str,
     gpu_level: &'static str,
     time_base: &'static str,
-    filter: Option<&'a str>,
-    filter_threads: u8,
     started: Instant,
 }
 
@@ -363,7 +269,6 @@ struct Encoded {
 struct ExportTarget<'a> {
     path: &'a Path,
     directory: &'a Path,
-    frame_size: FrameSize,
 }
 
 fn can_retry(error: &Error) -> bool {
@@ -511,7 +416,7 @@ impl Encoder<'_> {
             ));
         }
         let media = self.verify(target, frames, true, cancel).await?;
-        if matches!(encoder, GpuEncoder::MediaFoundation) {
+        if matches!(encoder, GpuEncoder::Amf | GpuEncoder::MediaFoundation) {
             verify_reordered_timestamps(&media, &self.job.tools, cancel).await?;
         }
         Ok(Encoded {
@@ -622,7 +527,6 @@ impl Encoder<'_> {
         validate(
             self.media,
             &media,
-            target.frame_size,
             frames,
             if using_gpu {
                 self.gpu_level
@@ -670,115 +574,9 @@ impl Encoder<'_> {
         progress.finish(log.report);
         Ok(progress)
     }
-
-    fn command(&self, pass: Pass, decoder: Option<&str>, passlog: &Path, output: &Path) -> Command {
-        let media = self.media;
-        let settings = &self.job.settings;
-        let mut command = process::command(&self.job.tools.ffmpeg);
-        command.args([
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostdin",
-            "-y",
-            "-xerror",
-            "-filter_threads",
-            &self.filter_threads.to_string(),
-            "-nostats",
-            "-stats_period",
-            "0.25",
-            "-progress",
-            "pipe:1",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            LOCAL_FORMATS,
-            "-noautorotate",
-        ]);
-        if let Some(decoder) = decoder {
-            let surface = if decoder == "cuda" { "cuda" } else { "d3d11" };
-            command.args([
-                format!("-hwaccel:{}", media.video_index),
-                decoder.to_owned(),
-                format!("-hwaccel_output_format:{}", media.video_index),
-                surface.to_owned(),
-            ]);
-        }
-        command
-            .arg("-i")
-            .arg(&media.path)
-            .args(["-map", &format!("0:{}", media.video_index)]);
-        let hardware_format = decoder.and_then(|_| download_format(media));
-        let cuda_frames = decoder == Some("cuda")
-            && matches!(pass, Pass::GpuOutput(GpuEncoder::Nvenc))
-            && self.filter.is_none()
-            && hardware_format == Some("nv12");
-        if let Some(format) = hardware_format.filter(|_| !cuda_frames) {
-            let mut filter = format!("hwdownload,format={format}");
-            if let Some(resize) = self.filter {
-                filter.push(',');
-                filter.push_str(resize);
-            }
-            command.arg("-vf").arg(filter);
-        } else if let Some(filter) = self.filter {
-            command.args(["-vf", filter]);
-        }
-        if !matches!(pass, Pass::Analysis) {
-            if let Some(index) = media.audio_index {
-                command.args([
-                    "-map",
-                    &format!("0:{index}"),
-                    "-c:a",
-                    "aac",
-                    "-profile:a",
-                    "aac_low",
-                    "-b:a",
-                    "160k",
-                ]);
-            }
-        }
-        command.args([
-            "-map_chapters",
-            "-1",
-            "-b:v",
-            &format!("{}k", settings.video_bitrate_kbps),
-            "-fps_mode:v",
-            "passthrough",
-            "-enc_time_base:v",
-            self.time_base,
-            "-g",
-            "250",
-        ]);
-        match pass {
-            Pass::GpuOutput(encoder) => {
-                encoder.configure(&mut command, self.gpu_level, cuda_frames)
-            }
-            Pass::Analysis | Pass::SoftwareOutput => {
-                let number = if matches!(pass, Pass::Analysis) {
-                    "1"
-                } else {
-                    "2"
-                };
-                command.args([
-                "-c:v", "libx264", "-preset", "faster",
-                "-profile:v", "high", "-level:v", self.level, "-pix_fmt", "yuv420p",
-                "-keyint_min", "25", "-sc_threshold", "40", "-refs", "2", "-bf", "3",
-                "-x264-params", "b-adapt=1:b-pyramid=2:rc-lookahead=20:mbtree=1:aq-mode=1:aq-strength=1.0:psy-rd=1.0,0.0",
-                "-threads:v", &settings.threads.to_string(), "-pass", number, "-passlogfile",
-            ]).arg(passlog);
-            }
-        }
-        if matches!(pass, Pass::Analysis) {
-            command.args(["-an", "-f", "null", null_device()]);
-        } else {
-            command
-                .args(["-movflags", "+faststart", "-f", "mp4"])
-                .arg(output);
-        }
-        command
-    }
 }
 
+mod command;
+
 #[cfg(test)]
-#[path = "encoding_checks.rs"]
 mod checks;

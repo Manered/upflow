@@ -1,4 +1,5 @@
 use super::*;
+use crate::process;
 use std::{env, fs, path::PathBuf};
 #[cfg(unix)]
 use std::{process::Command as StdCommand, sync::Mutex};
@@ -101,7 +102,7 @@ async fn unavailable_gpu_retries_with_cpu() {
     let mock = directory.path().join("mock-ffmpeg");
     let ffmpeg = tools.ffmpeg.to_str().unwrap().replace('\'', "'\"'\"'");
     fs::write(&mock, format!(
-        "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n    h264_nvenc|d3d11va|cuda) echo 'Video device unavailable' >&2; exit 1;;\n  esac\ndone\nexec '{ffmpeg}' \"$@\"\n"
+        "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n    h264_nvenc|h264_amf|d3d11va|cuda) echo 'Video device unavailable' >&2; exit 1;;\n  esac\ndone\nexec '{ffmpeg}' \"$@\"\n"
     )).unwrap();
     fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -157,11 +158,24 @@ async fn unavailable_gpu_retries_with_cpu() {
         .windows(2)
         .any(|args| args[0] == "-pix_fmt" && args[1] == "cuda"));
     assert!(!cuda_args.contains(&std::ffi::OsStr::new("-vf")));
+    let amf_command = encoder.command(
+        Pass::GpuOutput(GpuEncoder::Amf),
+        None,
+        target.path,
+        target.path,
+    );
+    let amf_args: Vec<_> = amf_command.as_std().get_args().collect();
+    assert!(amf_args
+        .windows(2)
+        .any(|args| args[0] == "-bf" && args[1] == "0"));
+    assert!(amf_args
+        .windows(2)
+        .any(|args| args[0] == "-max_b_frames" && args[1] == "0"));
     let output = encoder
         .export_using(
             Acceleration {
                 decoders: vec!["d3d11va", "cuda"],
-                encoders: vec![GpuEncoder::Nvenc],
+                encoders: vec![GpuEncoder::Nvenc, GpuEncoder::Amf],
             },
             &target,
             &cancel,
@@ -181,8 +195,14 @@ async fn unavailable_gpu_retries_with_cpu() {
         .find("Pass 1 of 1 | h264_nvenc | Decoder: CPU")
         .unwrap();
     assert!(cuda < d3d11 && d3d11 < cpu);
+    let amf = messages
+        .find("Pass 1 of 1 | h264_amf | Decoder: CPU")
+        .unwrap();
+    let x264 = messages
+        .find("Pass 2 of 2 | libx264 | Decoder: CPU")
+        .unwrap();
+    assert!(cpu < amf && amf < x264);
     assert!(messages.contains("GPU decoding unavailable"));
-    assert!(messages.contains("Pass 2 of 2 | libx264 | Decoder: CPU"));
     assert_eq!(output.encoder, "libx264");
     assert_eq!(output.decoder, None);
     assert_eq!(output.media.frames, Some(output.frames));
@@ -203,7 +223,6 @@ async fn benchmark_acceleration() {
     let job = Conversion {
         source,
         directory: None,
-        frame_size: None,
         settings: Settings::default(),
         log_directory: directory.path().to_owned(),
         tools,
@@ -223,92 +242,77 @@ async fn benchmark_acceleration() {
         }
     };
     let mut log = Log::new(&report, None);
-    for resize in std::iter::once(None).chain(media.suggested_frame_size.map(Some)) {
-        let frame_size = resize.unwrap_or(FrameSize {
-            width: media.width,
-            height: media.height,
-        });
-        let filter = resize.map(fit_filter);
-        let target = ExportTarget {
-            path: &directory.path().join("bench.mp4"),
-            directory: directory.path(),
+    let frame_size = FrameSize {
+        width: media.width,
+        height: media.height,
+    };
+    let target = ExportTarget {
+        path: &directory.path().join("bench.mp4"),
+        directory: directory.path(),
+    };
+    let encoder = Encoder {
+        job: &job,
+        media: &media,
+        level: level_for(frame_size, media.max_fps, job.settings.video_bitrate_kbps).unwrap(),
+        gpu_level: find_level(
             frame_size,
-        };
-        let mut encoder = Encoder {
-            job: &job,
-            media: &media,
-            level: level_for(frame_size, media.max_fps, job.settings.video_bitrate_kbps).unwrap(),
-            gpu_level: find_level(
-                frame_size,
-                media.max_fps,
-                job.settings.video_bitrate_kbps,
-                true,
-            )
-            .unwrap(),
-            time_base,
-            filter: filter.as_deref(),
-            filter_threads: 1,
-            started: Instant::now(),
-        };
-        let mut cases = vec![("CPU", None, None, 1)];
-        if resize.is_some() {
-            cases.push(("Four filter threads", None, None, 4));
-        }
-        if let Some(Some(decoder)) = hardware.decode_options(None).next() {
-            cases.push(("GPU decoding", None, Some(decoder), 1));
-        }
-        for gpu in &hardware.encoders {
-            let decoder = hardware.decode_options(Some(*gpu)).next().flatten();
-            cases.push((gpu.name(), Some(*gpu), decoder, 1));
-        }
+            media.max_fps,
+            job.settings.video_bitrate_kbps,
+            true,
+        )
+        .unwrap(),
+        time_base,
+        started: Instant::now(),
+    };
+    let mut cases = vec![("CPU", None, None)];
+    if let Some(Some(decoder)) = hardware.decode_options(None).next() {
+        cases.push(("GPU decoding", None, Some(decoder)));
+    }
+    for gpu in &hardware.encoders {
+        let decoder = hardware.decode_options(Some(*gpu)).next().flatten();
+        cases.push((gpu.name(), Some(*gpu), decoder));
+    }
 
-        let mut baseline = None;
-        for (label, gpu, decoder, threads) in cases {
-            encoder.filter_threads = threads;
-            let start = Instant::now();
-            let result = if let Some(gpu) = gpu {
-                encoder
-                    .gpu_export(gpu, decoder, &target, &cancel, &mut log)
-                    .await
-            } else {
-                encoder
-                    .cpu_export(decoder, &target, &cancel, &mut log, None)
-                    .await
-            };
-            match result {
-                Ok(export) => {
-                    let output = export.media;
-                    if output.sample_rate == Some(48_000)
-                        && output.channel_layout.as_deref() == Some("stereo")
-                    {
-                        mp4::patch_audio_tail(target.path).unwrap();
-                    }
-                    let mut hash = Sha256::new();
-                    io::copy(&mut fs::File::open(target.path).unwrap(), &mut hash).unwrap();
-                    let hash = hash.finalize();
-                    let matches = &hash == baseline.get_or_insert(hash);
-                    println!(
-                        "{}x{} | {label} | {:.2}s | {hash:x} | {}",
-                        frame_size.width,
-                        frame_size.height,
-                        start.elapsed().as_secs_f64(),
-                        if matches {
-                            "same bytes"
-                        } else {
-                            "different bytes"
-                        }
-                    );
-                    if label == "Four filter threads"
-                        && threads == resize_threads(&media, resize, job.settings.threads)
-                    {
-                        assert!(matches);
-                    }
+    let mut baseline = None;
+    for (label, gpu, decoder) in cases {
+        let start = Instant::now();
+        let result = if let Some(gpu) = gpu {
+            encoder
+                .gpu_export(gpu, decoder, &target, &cancel, &mut log)
+                .await
+        } else {
+            encoder
+                .cpu_export(decoder, &target, &cancel, &mut log, None)
+                .await
+        };
+        match result {
+            Ok(export) => {
+                let output = export.media;
+                if output.sample_rate == Some(48_000)
+                    && output.channel_layout.as_deref() == Some("stereo")
+                {
+                    mp4::patch_audio_tail(target.path).unwrap();
                 }
-                Err(error) if gpu.is_some() || decoder.is_some() => {
-                    println!("{label}: {} {}", error.message, error.detail)
-                }
-                Err(error) => panic!("{error:?}"),
+                let mut hash = Sha256::new();
+                io::copy(&mut fs::File::open(target.path).unwrap(), &mut hash).unwrap();
+                let hash = hash.finalize();
+                let matches = &hash == baseline.get_or_insert(hash);
+                println!(
+                    "{}x{} | {label} | {:.2}s | {hash:x} | {}",
+                    frame_size.width,
+                    frame_size.height,
+                    start.elapsed().as_secs_f64(),
+                    if matches {
+                        "same bytes"
+                    } else {
+                        "different bytes"
+                    }
+                );
             }
+            Err(error) if gpu.is_some() || decoder.is_some() => {
+                println!("{label}: {} {}", error.message, error.detail)
+            }
+            Err(error) => panic!("{error:?}"),
         }
     }
 }

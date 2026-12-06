@@ -2,19 +2,19 @@ import { useRef, useState } from "react";
 import {
   desktop,
   failure,
+  notifyExported,
+  recommendedBitrateKbps,
   type Failure,
-  type FrameSize,
   type Media,
   type Output,
   type Progress,
-  type Settings,
   type Update,
-} from "./native";
+} from "./api";
 import { QueuePace } from "./queue-progress";
 import { readQueue, writeQueue } from "./saved-queue";
 
 type JobStatus =
-  | "pending" | "checking" | "needsResolution" | "ready" | "encoding"
+  | "pending" | "checking" | "ready" | "encoding"
   | "complete" | "failed" | "cancelled" | "alreadyPatched";
 
 export type Job = {
@@ -22,7 +22,8 @@ export type Job = {
   path: string;
   status: JobStatus;
   media?: Media;
-  frameSize?: FrameSize | null;
+  // a bitrate the user picked for this file, unset means automatic
+  bitrateOverride?: number;
   output?: Output;
   issue?: Failure;
   progress?: Progress;
@@ -33,20 +34,14 @@ export function isFinished({ status }: Pick<Job, "status">) {
   return status === "complete" || status === "failed" || status === "cancelled";
 }
 
-function canConvert({ status }: Job) {
+function canConvert({ status }: Pick<Job, "status">) {
   return status === "pending" || status === "checking" || status === "ready";
 }
 
-export function needsFrameSize(job: Job) {
-  return job.status === "needsResolution" && !!job.media?.suggestedFrameSize;
-}
-
-export function matchesFrameSize(first: Job, second: Job) {
-  const a = first.media;
-  const b = second.media;
-  return a && b && needsFrameSize(second) && a.width === b.width && a.height === b.height
-    && a.suggestedFrameSize?.width === b.suggestedFrameSize?.width
-    && a.suggestedFrameSize?.height === b.suggestedFrameSize?.height;
+// what this file converts at, the user's pick or the automatic
+// recommendation from resolution and frame rate
+export function jobBitrate(job: Job): number | undefined {
+  return job.bitrateOverride ?? (job.media ? recommendedBitrateKbps(job.media) : undefined);
 }
 
 export type Notify = (
@@ -61,12 +56,17 @@ const maxLogLines = 500;
 
 export function useQueue(notify: Notify, openLogs: (id: string) => void) {
   const [jobs, setJobs] = useState<Job[]>(() =>
-    readQueue().map((item, index) => ({ ...item, id: String(index + 1), status: "pending" })),
+    readQueue().map((item, index) => ({
+      id: String(index + 1),
+      path: item.path,
+      bitrateOverride: item.bitrate,
+      status: "pending",
+    })),
   );
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  // Native callbacks and the conversion loop read the latest queue between renders.
+  // native callbacks and the conversion loop read the latest queue between renders
   const jobsRef = useRef(jobs);
   const active = useRef<{ id: string; attempt: string } | null>(null);
   const batch = useRef<{ onlyJobId?: string; settled: number; pace: QueuePace } | null>(null);
@@ -83,7 +83,9 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
     setJobs(jobsRef.current);
     const snapshot = JSON.stringify(jobsRef.current
       .filter((job) => !isFinished(job))
-      .map(({ path, frameSize }) => ({ path, frameSize })));
+      .map(({ path, bitrateOverride }) => (
+        bitrateOverride === undefined ? { path } : { path, bitrate: bitrateOverride }
+      )));
     if (snapshot === savedSnapshot.current) return;
     try {
       writeQueue(snapshot);
@@ -136,9 +138,7 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
       const media = await desktop.inspect(job.path);
       patch(job.id, {
         media,
-        status: media.alreadyPatched ? "alreadyPatched"
-          : media.suggestedFrameSize && job.frameSize === undefined ? "needsResolution"
-          : "ready",
+        status: media.alreadyPatched ? "alreadyPatched" : "ready",
       });
     } catch (error) {
       if (jobsRef.current.some((candidate) => candidate.id === job.id)) markFailed(job, failure(error));
@@ -203,22 +203,15 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
       issue: undefined,
       progress: undefined,
       finalizing: false,
-      status: !job.media ? "pending"
-        : job.media.suggestedFrameSize && job.frameSize === undefined ? "needsResolution"
-        : "ready",
+      status: job.media ? "ready" : "pending",
     });
     inspectPending();
   }
 
-  function chooseFrameSize(id: string, frameSize: FrameSize | null, applyToMatching: boolean) {
+  function setBitrate(id: string, bitrate: number | null) {
     const job = jobsRef.current.find((candidate) => candidate.id === id);
-    if (!job || !needsFrameSize(job)) return;
-    replaceJobs((previous) => previous.map((candidate) => {
-      if (candidate.id === id || (applyToMatching && matchesFrameSize(job, candidate))) {
-        return { ...candidate, frameSize, status: "ready" };
-      }
-      return candidate;
-    }));
+    if (!job || job.status === "encoding") return;
+    patch(id, { bitrateOverride: bitrate ?? undefined });
   }
 
   function recheck() {
@@ -226,13 +219,13 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
     replaceJobs((previous) => previous.map((job) => job.status === "complete" ? job : {
       id: String(++nextId.current),
       path: job.path,
-      frameSize: job.frameSize,
+      bitrateOverride: job.bitrateOverride,
       status: "pending",
     }));
     inspectPending();
   }
 
-  async function start(settings: Settings, onlyJobId?: string) {
+  async function start(onlyJobId?: string) {
     const matchesRequestedJob = (job: Job) => !onlyJobId || job.id === onlyJobId;
     if (
       runningRef.current ||
@@ -247,7 +240,6 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
     batch.current = { onlyJobId, settled: 0, pace: new QueuePace() };
     setRunning(true);
     let completed = 0;
-    let lastOutput: Output | undefined;
 
     try {
       await inspectionTask.current;
@@ -262,15 +254,19 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
           await inspect(job);
           continue;
         }
+        const bitrate = jobBitrate(job);
+        if (!bitrate) {
+          markFailed(job, { code: "missingBitrate", message: "This file has no bitrate yet.", detail: "" });
+          continue;
+        }
 
         const attempt = String(++nextId.current);
         active.current = { id: job.id, attempt };
         logs.current.delete(job.id);
         patch(job.id, { status: "encoding", issue: undefined, finalizing: false, progress: undefined });
         try {
-          const output = await desktop.convert(attempt, job.id, job.path, job.frameSize ?? null);
+          const output = await desktop.convert(attempt, job.id, job.path, bitrate);
           patch(job.id, { output, status: "complete" });
-          lastOutput = output;
           completed++;
         } catch (error) {
           const issue = failure(error);
@@ -300,12 +296,8 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
     }
 
     if (completed) notify(completed === 1 ? "Video exported." : `${completed} videos exported.`, "success");
-    if (lastOutput && settings.openFolderAfterConversion) {
-      try {
-        await desktop.openFolder(lastOutput.directory);
-      } catch (error) {
-        notify(failure(error).message, "error");
-      }
+    if (completed && !document.hasFocus()) {
+      void notifyExported(completed);
     }
   }
 
@@ -340,13 +332,17 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
   const activeBatch = batch.current;
   let batchProgress: number | null = null;
   let queueTimeLeft: number | null = null;
+  let jobEta: number | null = null;
   if (activeBatch) {
     const remaining = jobs.filter((job) =>
       (!activeBatch.onlyJobId || activeBatch.onlyJobId === job.id) &&
       (canConvert(job) || job.status === "encoding"),
     );
-    if (!stopping) queueTimeLeft = activeBatch.pace.estimate(remaining);
     const current = remaining.find((job) => job.status === "encoding");
+    if (!stopping) {
+      queueTimeLeft = activeBatch.pace.estimate(remaining);
+      jobEta = current ? activeBatch.pace.remainingSeconds(current) : null;
+    }
     const percent = current?.finalizing ? 100 : current?.progress?.percent;
     const total = activeBatch.settled + remaining.length;
     if (total && (activeBatch.settled || percent !== undefined)) {
@@ -362,12 +358,13 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
     cancelling,
     batchProgress,
     queueTimeLeft,
+    jobEta,
     logs,
     add,
     remove,
     clearFinished,
     retry,
-    chooseFrameSize,
+    setBitrate,
     recheck,
     inspectPending,
     start,

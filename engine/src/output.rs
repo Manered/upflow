@@ -1,4 +1,4 @@
-use crate::{Error, FrameSize, Media, Settings};
+use crate::{Error, Media, Settings};
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -63,44 +63,68 @@ pub(crate) fn output_directory<'a>(
 pub(crate) fn validate(
     input: &Media,
     output: &Media,
-    frame_size: FrameSize,
     encoded_frames: u64,
     level: &str,
     gpu: bool,
 ) -> Result<(), Error> {
-    // A container may estimate VFR frame rate from the span between its first and last timestamps.
+    // a container may estimate vfr frame rate from the span between the first and last timestamps
     let rate_tolerance = (input.fps * (2.0 / encoded_frames as f64).max(0.01)).max(0.02);
     let duration_tolerance = (2.0 / input.fps).max(0.12);
     let required_level = level
         .replace('.', "")
         .parse::<i32>()
-        .expect("known H.264 level");
-    let valid_level = output.level.is_some_and(|level| {
-        if gpu {
-            level >= required_level
-        } else {
-            level == required_level
-        }
-    });
-    if output.video_codec != "h264"
-        || output.profile.as_deref() != Some("High")
-        || !valid_level
-        || output.pixel_format.as_deref() != Some("yuv420p")
-        || !output.container.split(',').any(|format| format == "mp4")
-        || (output.width, output.height) != (frame_size.width, frame_size.height)
-        || output.frames != Some(encoded_frames)
-        || (input.fps - output.fps).abs() > rate_tolerance
-        || ((input.has_video_duration || input.audio_index.is_none())
-            && (input.duration - output.duration).abs() > duration_tolerance)
-        || (input.audio_index.is_some()
-            && (output.audio_codec.as_deref() != Some("aac")
-                || output.audio_profile.as_deref() != Some("LC")))
-        || (input.audio_index.is_none() && output.audio_index.is_some())
+        .expect("known h264 level");
+    let level_ok = output
+        .level
+        .is_some_and(|found| if gpu { found >= required_level } else { found == required_level });
+
+    let mut problems = Vec::new();
+    if output.video_codec != "h264" {
+        problems.push("the video codec isn't h264");
+    }
+    if output.profile.as_deref() != Some("High") {
+        problems.push("the profile isn't high");
+    }
+    if !level_ok {
+        problems.push("the encoded level doesn't match what was requested");
+    }
+    if output.pixel_format.as_deref() != Some("yuv420p") {
+        problems.push("the pixel format isn't yuv420p");
+    }
+    if !output.container.split(',').any(|format| format == "mp4") {
+        problems.push("the container isn't mp4");
+    }
+    if (output.width, output.height) != (input.width, input.height) {
+        problems.push("the frame size changed");
+    }
+    if output.frames != Some(encoded_frames) {
+        problems.push("the frame count doesn't match what was encoded");
+    }
+    if (input.fps - output.fps).abs() > rate_tolerance {
+        problems.push("the frame rate drifted");
+    }
+    if (input.has_video_duration || input.audio_index.is_none())
+        && (input.duration - output.duration).abs() > duration_tolerance
     {
+        problems.push("the duration drifted");
+    }
+    if input.audio_index.is_some()
+        && (output.audio_codec.as_deref() != Some("aac")
+            || output.audio_profile.as_deref() != Some("LC"))
+    {
+        problems.push("the audio isn't aac lc");
+    }
+    if input.audio_index.is_none() && output.audio_index.is_some() {
+        problems.push("audio showed up without a source");
+    }
+    if !problems.is_empty() {
         return Err(Error::new(
             "invalidOutput",
             "The completed video did not pass validation.",
-            format!("Input: {input:?}\nOutput: {output:?}\nEncoded frames: {encoded_frames}"),
+            format!(
+                "{}\nInput: {input:?}\nOutput: {output:?}\nEncoded frames: {encoded_frames}",
+                problems.join("\n")
+            ),
         ));
     }
     Ok(())

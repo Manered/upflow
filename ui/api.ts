@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 
 export type Settings = {
   theme: "system" | "light" | "dark";
@@ -10,14 +11,24 @@ export type Settings = {
   threads: number;
   gpuDecoding: boolean;
   gpuEncoding: boolean;
-  videoBitrateKbps: number;
-  openFolderAfterConversion: boolean;
   keepLogs: boolean;
   ffmpegPath: string | null;
 };
 
-export const bitrateStepKbps = 16_617;
-export const bitrateSteps = 7;
+export const bitrateOptionsKbps = [12_450, 16_600, 24_900, 33_200, 49_900];
+
+const bitrateFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+
+export const bitrateMbps = (kbps: number) => bitrateFormat.format(kbps / 1000);
+
+// the bitrate options double as the recommendations for 1080p 30/60/120 and
+// 4k 60, so snap the calculated value to the nearest one
+export function recommendedBitrateKbps({ width, height, fps }: { width: number; height: number; fps: number }) {
+  const raw = 16_600 * Math.sqrt((width * height) / (1920 * 1080)) * ((fps + 60) / 120);
+  return bitrateOptionsKbps.reduce(
+    (best, option) => (Math.abs(option - raw) < Math.abs(best - raw) ? option : best),
+  );
+}
 
 export const defaults: Settings = {
   theme: "system",
@@ -26,8 +37,6 @@ export const defaults: Settings = {
   threads: 16,
   gpuDecoding: true,
   gpuEncoding: true,
-  videoBitrateKbps: bitrateStepKbps,
-  openFolderAfterConversion: false,
   keepLogs: false,
   ffmpegPath: null,
 };
@@ -38,7 +47,6 @@ export type Media = FrameSize & {
   path: string;
   name: string;
   alreadyPatched: boolean;
-  suggestedFrameSize: FrameSize | null;
   fps: number;
   duration: number;
   size: number;
@@ -56,7 +64,7 @@ export type Output = {
   size: number;
   directory: string;
   audioPatch: AudioPatch;
-  encoder: "libx264" | "h264_nvenc" | "h264_mf";
+  encoder: "libx264" | "h264_nvenc" | "h264_amf" | "h264_mf";
   decoder: "cpu" | "d3d11va" | "cuda";
 };
 export type Progress = {
@@ -80,19 +88,35 @@ export function failure(error: unknown): Failure {
   return { code: "unexpected", message: "Something went wrong. Try again.", detail: String(error) };
 }
 
+// windows toast for a finished batch, only worth it when the app is in the background
+export async function notifyExported(count: number) {
+  try {
+    let granted = await isPermissionGranted();
+    if (!granted) {
+      granted = (await requestPermission()) === "granted";
+    }
+    if (granted) {
+      sendNotification(count === 1 ? "1 video exported" : `${count} videos exported`);
+    }
+  } catch {
+    // notifications are optional, probably fine to ignore this
+  }
+}
+
 export const windowApi = getCurrentWindow();
 
 export const desktop = {
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (value: Settings) => invoke<Settings>("save_settings", { value }),
   inspect: (path: string) => invoke<Media>("inspect_media", { path }),
-  convert: (jobId: string, queueId: string, path: string, frameSize: FrameSize | null) =>
-    invoke<Output>("start_conversion", { jobId, queueId, path, frameSize }),
+  convert: (jobId: string, queueId: string, path: string, bitrateKbps: number) =>
+    invoke<Output>("start_conversion", { jobId, queueId, path, bitrateKbps }),
   discardCheckpoints: (queueIds: string[]) => invoke<void>("discard_checkpoints", { queueIds }),
   cancel: (jobId: string) => invoke<void>("cancel_conversion", { jobId }),
-  openFolder: (path: string) => invoke<void>("open_directory", { path }),
   openResult: (path: string, reveal: boolean) => invoke<void>("open_result", { path, reveal }),
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
   confirmClose: () => invoke<void>("confirm_close"),
+  latestRelease: () => invoke<{ version: string } | null>("latest_release"),
   onCloseRequest: (handle: () => void) => listen("close-requested", handle),
   onUpdate: (onUpdate: (update: Update) => void) =>
     listen<Update>("conversion-update", ({ payload }) => onUpdate(payload)),
@@ -126,4 +150,5 @@ export const desktop = {
   chooseDirectory: () => open({ title: "Choose an output folder", directory: true }),
   chooseFFmpeg: () =>
     open({ title: "Choose FFmpeg", filters: [{ name: "Executable", extensions: ["exe"] }] }),
+  toolsMissing: () => invoke<boolean>("tools_missing"),
 };

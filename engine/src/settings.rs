@@ -6,9 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 16_617;
-const VIDEO_BITRATE_STEPS: u32 = 7;
-const MAX_VIDEO_BITRATE_KBPS: u32 = DEFAULT_VIDEO_BITRATE_KBPS * VIDEO_BITRATE_STEPS;
+pub(crate) const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 16_600;
+/// bitrate options in kbps, they double as the recommendations for 1080p 30/60/120
+/// and 4k 60, so old saved values just snap to the nearest one
+pub(crate) const VIDEO_BITRATE_OPTIONS_KBPS: [u32; 5] = [12_450, 16_600, 24_900, 33_200, 49_900];
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,7 +30,6 @@ pub struct Settings {
     pub gpu_decoding: bool,
     pub gpu_encoding: bool,
     pub video_bitrate_kbps: u32,
-    pub open_folder_after_conversion: bool,
     pub keep_logs: bool,
     pub ffmpeg_path: Option<PathBuf>,
 }
@@ -44,7 +44,6 @@ impl Default for Settings {
             gpu_decoding: true,
             gpu_encoding: true,
             video_bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
-            open_folder_after_conversion: false,
             keep_logs: false,
             ffmpeg_path: None,
         }
@@ -60,12 +59,10 @@ impl Settings {
         if !(1..=256).contains(&settings.threads) {
             settings.threads = 16;
         }
-        let step = settings
-            .video_bitrate_kbps
-            .saturating_add(DEFAULT_VIDEO_BITRATE_KBPS / 2)
-            / DEFAULT_VIDEO_BITRATE_KBPS;
-        settings.video_bitrate_kbps =
-            step.clamp(1, VIDEO_BITRATE_STEPS) * DEFAULT_VIDEO_BITRATE_KBPS;
+        settings.video_bitrate_kbps = VIDEO_BITRATE_OPTIONS_KBPS
+            .into_iter()
+            .min_by_key(|option| option.abs_diff(settings.video_bitrate_kbps))
+            .unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS);
         let has_valid_output_directory = settings
             .output_directory
             .as_ref()
@@ -120,16 +117,12 @@ impl Settings {
     }
 
     pub(crate) fn validate_video_bitrate(&self) -> Result<(), Error> {
-        if (DEFAULT_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.video_bitrate_kbps)
-            && self
-                .video_bitrate_kbps
-                .is_multiple_of(DEFAULT_VIDEO_BITRATE_KBPS)
-        {
+        if VIDEO_BITRATE_OPTIONS_KBPS.contains(&self.video_bitrate_kbps) {
             Ok(())
         } else {
             Err(Error::new(
                 "settings",
-                "Choose one of the seven bitrate options.",
+                "Choose one of the bitrate options.",
                 "",
             ))
         }

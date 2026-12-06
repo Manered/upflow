@@ -1,12 +1,14 @@
 mod acceleration;
 mod checkpoint;
 mod encode;
+mod level;
 mod media;
 mod mp4;
 mod output;
 mod process;
 mod progress;
 mod settings;
+mod timing;
 
 pub use checkpoint::PassCheckpoint;
 pub use encode::{convert, convert_with_retry, Conversion};

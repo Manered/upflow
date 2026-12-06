@@ -2,8 +2,8 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { useState } from "react";
 import { sizeLabel } from "./format";
-import type { AudioPatch, Output } from "./native";
-import { Button } from "./ui";
+import type { AudioPatch, Output } from "./api";
+import { Button, closeAndFocus } from "./components";
 
 const patchMessages: Record<AudioPatch, string> = {
   applied: "Applied",
@@ -15,6 +15,7 @@ const patchMessages: Record<AudioPatch, string> = {
 const encoders: Record<Output["encoder"], string> = {
   libx264: "CPU (x264)",
   h264_nvenc: "GPU (NVIDIA)",
+  h264_amf: "GPU (AMD)",
   h264_mf: "GPU (Media Foundation)",
 };
 
@@ -37,11 +38,7 @@ export function ExportDetails({ output, onClose, returnFocus }: {
         <Dialog.Overlay className="modal-overlay" />
         <Dialog.Content
           className="modal export-details"
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            returnFocus();
-            onClose();
-          }}
+          onCloseAutoFocus={closeAndFocus(onClose, returnFocus)}
         >
           <div className="modal-header">
             <div className="modal-heading">

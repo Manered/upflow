@@ -1,4 +1,4 @@
-use crate::{Conversion, FrameSize};
+use crate::Conversion;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -20,7 +20,6 @@ pub struct PassCheckpoint {
 pub(crate) struct CheckpointKey {
     source: FileDigest,
     encoder: FileDigest,
-    frame_size: Option<FrameSize>,
     bitrate: u32,
     threads: u16,
     time_base: &'static str,
@@ -41,13 +40,11 @@ impl CheckpointKey {
         let source_stamp = stamp(&source).ok()?;
         let encoder_stamp = stamp(&encoder).ok()?;
         let settings = job.settings.clone();
-        let frame_size = job.frame_size;
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             Some(Self {
                 source: FileDigest::read(source, source_stamp, &cancel).ok()?,
                 encoder: FileDigest::read(encoder, encoder_stamp, &cancel).ok()?,
-                frame_size,
                 bitrate: settings.video_bitrate_kbps,
                 threads: settings.threads,
                 time_base,
