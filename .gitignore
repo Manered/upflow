@@ -3,7 +3,10 @@ dist/
 target/
 shell/gen/
 release/
+/result
+/result-*
 media-tools/
+media-tools-linux/
 .claude/
 .vscode/
 .idea/

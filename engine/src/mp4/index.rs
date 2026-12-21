@@ -162,7 +162,11 @@ pub(super) fn shift_media(file: &mut File, start: u64, end: u64, shift: u64) -> 
     Ok(())
 }
 
-pub(super) fn place_index(index: Vec<u8>, start: u64, data_start: u64) -> io::Result<(Vec<u8>, u64)> {
+pub(super) fn place_index(
+    index: Vec<u8>,
+    start: u64,
+    data_start: u64,
+) -> io::Result<(Vec<u8>, u64)> {
     let room = data_start - start;
     let mut shift = 0;
     let mut adjusted = None;

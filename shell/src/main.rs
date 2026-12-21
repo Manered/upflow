@@ -5,8 +5,8 @@ mod commands;
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
 use tauri::{Emitter, Manager, WindowEvent};
-use upflow_engine::{PassCheckpoint, Settings};
 use tokio_util::sync::CancellationToken;
+use upflow_engine::{PassCheckpoint, Settings};
 
 pub(crate) struct Application {
     pub(crate) data_directory: PathBuf,

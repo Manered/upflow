@@ -11,7 +11,7 @@ import {
   type Update,
 } from "./api";
 import { QueuePace } from "./queue-progress";
-import { readQueue, writeQueue } from "./saved-queue";
+import { pathKey, readQueue, writeQueue } from "./saved-queue";
 
 type JobStatus =
   | "pending" | "checking" | "ready" | "encoding"
@@ -42,6 +42,13 @@ function canConvert({ status }: Pick<Job, "status">) {
 // recommendation from resolution and frame rate
 export function jobBitrate(job: Job): number | undefined {
   return job.bitrateOverride ?? (job.media ? recommendedBitrateKbps(job.media) : undefined);
+}
+
+export function exportEstimate(job: Job): number | null {
+  if (!job.media || isFinished(job) || job.status === "alreadyPatched") return null;
+  const bitrate = jobBitrate(job);
+  if (!bitrate) return null;
+  return (bitrate + (job.media.audioBitrateKbps ?? 0)) * 125 * job.media.duration;
 }
 
 export type Notify = (
@@ -161,11 +168,11 @@ export function useQueue(notify: Notify, openLogs: (id: string) => void) {
 
   function add(paths: string[]) {
     const queuedPaths = new Set(
-      jobsRef.current.filter((job) => job.status !== "complete").map((job) => job.path.toLowerCase()),
+      jobsRef.current.filter((job) => job.status !== "complete").map((job) => pathKey(job.path)),
     );
     const newJobs: Job[] = [];
     for (const path of paths) {
-      const key = path.toLowerCase();
+      const key = pathKey(path);
       if (queuedPaths.has(key)) continue;
       queuedPaths.add(key);
       newJobs.push({ id: String(++nextId.current), path, status: "pending" });

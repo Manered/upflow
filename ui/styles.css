@@ -1027,6 +1027,50 @@ svg {
 .bitrate-option[data-state="checked"] {
   font-weight: 500;
 }
+.bitrate-dialog {
+  width: min(390px, calc(100% - 36px));
+}
+.bitrate-dialog form {
+  display: contents;
+}
+.bitrate-dialog-body {
+  display: grid;
+  gap: 7px;
+  padding: 5px 18px 18px;
+}
+.bitrate-dialog-body label {
+  font-size: 13px;
+  font-weight: 500;
+}
+.bitrate-input {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--background);
+}
+.bitrate-input:focus-within {
+  border-color: var(--focus);
+}
+.bitrate-input input {
+  min-width: 0;
+  flex: 1;
+  padding: 9px 10px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.bitrate-input span {
+  padding-right: 10px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.bitrate-help {
+  color: var(--secondary);
+  font-size: 12px;
+}
 .settings-error {
   padding: 7px 9px;
   border-radius: 7px;

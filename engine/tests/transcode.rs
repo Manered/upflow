@@ -8,7 +8,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
-use upflow_engine::{convert, convert_with_retry, inspect, plan_outputs, AudioPatch, Conversion, Event, Settings, Tools};
+use upflow_engine::{
+    convert, convert_with_retry, inspect, plan_outputs, AudioPatch, Conversion, Event, Settings,
+    Tools,
+};
 
 fn tools() -> Tools {
     let binary = |key, name: &str| {
@@ -128,6 +131,67 @@ fn no_staging(base: &Path) {
     }));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux video drivers and UPFLOW_TEST_ENCODER / UPFLOW_TEST_DECODER"]
+async fn linux_acceleration_switches() {
+    let encoder = std::env::var("UPFLOW_TEST_ENCODER").expect("Expected encoder, e.g. h264_nvenc");
+    let decoder = std::env::var("UPFLOW_TEST_DECODER").expect("Expected decoder, e.g. cuda");
+    let b = tools();
+    let base = tempfile::tempdir().unwrap();
+    let input = base.path().join("GPU test.mp4");
+    run(Command::new(&b.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=60:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=1",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ])
+        .arg(&input));
+
+    // Test the production discovery and retry chain. A successful CPU fallback
+    // must not mask a broken hardware path on a machine with a supported GPU.
+    for (encode, decode) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut conversion = job(&input, base.path(), &b);
+        conversion.settings.video_bitrate_kbps = 9_876;
+        conversion.settings.gpu_encoding = encode;
+        conversion.settings.gpu_decoding = decode;
+        let output = convert(conversion, CancellationToken::new(), |event| {
+            if let Event::Log { line } = event {
+                eprintln!("{line}");
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            output.encoder,
+            if encode { encoder.as_str() } else { "libx264" }
+        );
+        assert_eq!(
+            output.decoder,
+            if decode { decoder.as_str() } else { "cpu" }
+        );
+        assert_eq!(output.audio_patch, AudioPatch::Applied);
+        assert!(output.audio_copied);
+        assert_eq!(
+            probe(&b.ffprobe, &output.path, false)["streams"][0]["nb_frames"],
+            "60"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264 on PATH or set via environment"]
 async fn inputs_progress_collision_and_errors() {
@@ -146,7 +210,7 @@ async fn inputs_progress_collision_and_errors() {
         (
             "sample 2.mov",
             "testsrc2=s=384x216:r=30000/1001:d=2",
-            "hevc",
+            "libx265",
             Some("48000"),
             "30000/1001",
             60,
@@ -168,14 +232,15 @@ async fn inputs_progress_collision_and_errors() {
             60,
         ),
     ];
+    // The portable build decodes HEVC and VP9 but cannot generate those inputs.
+    let fixture_tool = std::env::var_os("UPFLOW_FIXTURE_FFMPEG").map(PathBuf::from);
     for (name, source, codec, rate, fps, frame_count) in cases {
         let input = folder.join(name);
-        // the bundled build decodes hevc but has no libx265 to create fixtures with
         fixture(
-            &b.ffmpeg,
+            fixture_tool.as_deref().unwrap_or(&b.ffmpeg),
             &input,
             source,
-            if codec == "hevc" { "libx265" } else { codec },
+            codec,
             rate,
         );
         let media = inspect(&input, &b, &CancellationToken::new())
@@ -201,11 +266,13 @@ async fn inputs_progress_collision_and_errors() {
         assert_eq!(video["nb_frames"], frame_count.to_string());
         assert_eq!(video["width"], media.width);
         assert_eq!(video["height"], media.height);
-        if let Some(rate) = rate {
+        if rate.is_some() {
             let audio = &metadata["streams"][1];
             assert_eq!(audio["codec_name"], "aac");
             assert_eq!(audio["profile"], "LC");
-            assert_eq!(audio["sample_rate"], rate);
+            assert_eq!(audio["sample_rate"], "48000");
+            assert_eq!(audio["channel_layout"], "stereo");
+            assert_eq!(output.audio_patch, AudioPatch::Applied);
         } else {
             assert_eq!(metadata["streams"].as_array().unwrap().len(), 1);
         }
@@ -329,10 +396,10 @@ fn settings_round_trip_and_invalid_json() {
     fs::write(&path, r#"{"threads":8,"theme":"dark"}"#).unwrap();
     assert_eq!(Settings::load(&path).video_bitrate_kbps, 16_600);
     fs::write(&path, r#"{"threads":8,"videoBitrateKbps":100001}"#).unwrap();
-    assert_eq!(Settings::load(&path).video_bitrate_kbps, 49_900);
+    assert_eq!(Settings::load(&path).video_bitrate_kbps, 100_001);
     assert_eq!(Settings::load(&path).threads, 8);
     let invalid = Settings {
-        video_bitrate_kbps: 100_001,
+        video_bitrate_kbps: 1_000_001,
         ..Settings::default()
     };
     assert_eq!(invalid.save(&path).unwrap_err().code, "settings");
@@ -733,6 +800,38 @@ async fn recognizes_patched_files_and_prevents_double_patching() {
     assert_eq!(output.audio_patch, AudioPatch::Applied);
     assert_eq!(output.encoder, "libx264");
     assert_eq!(output.decoder, "cpu");
+    assert!(output.audio_copied);
+
+    // Stream copy must preserve each AAC packet before the four patched packets.
+    let packets = |path: &Path| {
+        let data = run(Command::new(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_data_hash",
+                "sha256",
+                "-show_entries",
+                "packet=data_hash",
+                "-of",
+                "json",
+            ])
+            .arg(path));
+        serde_json::from_slice::<Value>(&data.stdout).unwrap()["packets"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let before = packets(&source);
+    let after = packets(&output.path);
+    assert!(before.len() > 4 && before[0]["data_hash"].is_string());
+    assert_eq!(before.len(), after.len());
+    let end = before.len() - 4;
+    for (i, (a, b)) in before[..end].iter().zip(&after).enumerate() {
+        assert_eq!(a["data_hash"], b["data_hash"], "audio packet {i}");
+    }
 
     let bytes = fs::read(&output.path).unwrap();
     let mut boxes = Vec::new();
@@ -769,13 +868,14 @@ async fn recognizes_patched_files_and_prevents_double_patching() {
 
 #[tokio::test]
 #[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264 on PATH or set via environment"]
-async fn reports_why_audio_patch_was_skipped() {
+async fn normalizes_audio_and_keeps_silent_videos_silent() {
     let folder = tempfile::tempdir().unwrap();
     let base = folder.path();
     let tools = tools();
     for (audio_rate, expected) in [
         (None, AudioPatch::NoAudio),
-        (Some("44100"), AudioPatch::NeedsStereo),
+        (Some("44100"), AudioPatch::Applied),
+        (Some("48000"), AudioPatch::Applied),
     ] {
         let source = base.join(format!("source-{}.mp4", audio_rate.unwrap_or("silent")));
         fixture(
@@ -789,5 +889,55 @@ async fn reports_why_audio_patch_was_skipped() {
             .await
             .unwrap();
         assert_eq!(output.audio_patch, expected);
+        assert!(!output.audio_copied);
+        let streams = probe(&tools.ffprobe, &output.path, false);
+        if audio_rate.is_some() {
+            assert_eq!(streams["streams"][1]["sample_rate"], "48000");
+            assert_eq!(streams["streams"][1]["channel_layout"], "stereo");
+        } else {
+            assert_eq!(streams["streams"].as_array().unwrap().len(), 1);
+        }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264"]
+async fn downmixes_surround_and_passes_custom_bitrate_to_both_passes() {
+    let folder = tempfile::tempdir().unwrap();
+    let b = tools();
+    let source = folder.path().join("surround.mov");
+    run(Command::new(&b.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30:d=1",
+        ])
+        .args(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=5.1:d=1"])
+        .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+        .arg(&source));
+    let mut conversion = job(&source, folder.path(), &b);
+    conversion.settings.video_bitrate_kbps = 2_345;
+    let commands = Mutex::new(Vec::new());
+    let output = convert(conversion, CancellationToken::new(), |event| {
+        if let Event::Log { line } = event {
+            if line.contains("-b:v") {
+                commands.lock().unwrap().push(line);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let commands = commands.into_inner().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert!(commands.iter().all(|line| line.contains("2345k")));
+    assert!(!output.audio_copied);
+    assert_eq!(output.audio_patch, AudioPatch::Applied);
+    let info = probe(&b.ffprobe, &output.path, false);
+    let audio = &info["streams"][1];
+    assert_eq!(audio["sample_rate"], "48000");
+    assert_eq!(audio["channel_layout"], "stereo");
+    assert_eq!(audio["profile"], "LC");
 }

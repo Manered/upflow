@@ -19,7 +19,10 @@ pub(crate) fn get_settings(state: State<'_, Application>) -> Settings {
 }
 
 #[tauri::command]
-pub(crate) fn save_settings(value: Settings, state: State<'_, Application>) -> Result<Settings, Error> {
+pub(crate) fn save_settings(
+    value: Settings,
+    state: State<'_, Application>,
+) -> Result<Settings, Error> {
     let mut settings = state.settings.lock().expect("settings lock");
     value.save(&state.data_directory.join("settings.json"))?;
     *settings = value;
@@ -27,7 +30,10 @@ pub(crate) fn save_settings(value: Settings, state: State<'_, Application>) -> R
 }
 
 #[tauri::command]
-pub(crate) async fn inspect_media(path: PathBuf, state: State<'_, Application>) -> Result<Media, Error> {
+pub(crate) async fn inspect_media(
+    path: PathBuf,
+    state: State<'_, Application>,
+) -> Result<Media, Error> {
     let tools = Tools::locate(&state.snapshot())?;
     let cancel = CancellationToken::new();
     {
@@ -137,9 +143,8 @@ pub(crate) fn open_url(url: String) -> Result<(), Error> {
     if !ALLOWED.contains(&url.as_str()) {
         return Err(Error::new("openUrl", "This link is not allowed.", url));
     }
-    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|error| {
-        Error::new("openUrl", "Could not open the link.", error)
-    })
+    tauri_plugin_opener::open_url(&url, None::<&str>)
+        .map_err(|error| Error::new("openUrl", "Could not open the link.", error))
 }
 
 /// true when the release tag is a newer version than the running app

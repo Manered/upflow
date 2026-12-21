@@ -16,6 +16,7 @@ pub struct Output {
     pub size: u64,
     pub directory: PathBuf,
     pub audio_patch: AudioPatch,
+    pub audio_copied: bool,
     pub encoder: &'static str,
     pub decoder: &'static str,
 }
@@ -25,7 +26,6 @@ pub struct Output {
 pub enum AudioPatch {
     Applied,
     NoAudio,
-    NeedsStereo,
     TooShort,
 }
 
@@ -74,9 +74,13 @@ pub(crate) fn validate(
         .replace('.', "")
         .parse::<i32>()
         .expect("known h264 level");
-    let level_ok = output
-        .level
-        .is_some_and(|found| if gpu { found >= required_level } else { found == required_level });
+    let level_ok = output.level.is_some_and(|found| {
+        if gpu {
+            found >= required_level
+        } else {
+            found == required_level
+        }
+    });
 
     let mut problems = Vec::new();
     if output.video_codec != "h264" {
@@ -108,11 +112,8 @@ pub(crate) fn validate(
     {
         problems.push("the duration drifted");
     }
-    if input.audio_index.is_some()
-        && (output.audio_codec.as_deref() != Some("aac")
-            || output.audio_profile.as_deref() != Some("LC"))
-    {
-        problems.push("the audio isn't aac lc");
+    if input.audio_index.is_some() && !output.can_copy_audio {
+        problems.push("expected 48 kHz stereo AAC-LC audio");
     }
     if input.audio_index.is_none() && output.audio_index.is_some() {
         problems.push("audio showed up without a source");

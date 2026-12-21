@@ -73,6 +73,9 @@ pub struct Media {
     pub already_patched: bool,
     pub video_codec: String,
     pub audio_codec: Option<String>,
+    pub can_copy_audio: bool,
+    /// Expected output bitrate. Copied tracks keep their source rate.
+    pub audio_bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channel_layout: Option<String>,
     pub container: String,
@@ -87,8 +90,18 @@ pub struct Media {
     pub(crate) pixel_format: Option<String>,
     #[serde(skip)]
     pub(crate) has_b_frames: u8,
-    pub(crate) audio_profile: Option<String>,
     pub(crate) has_video_duration: bool,
+}
+
+pub(crate) const AAC_BITRATE_KBPS: u32 = 160;
+
+impl Stream {
+    fn is_target_audio(&self) -> bool {
+        self.codec_name == "aac"
+            && self.profile.as_deref() == Some("LC")
+            && self.sample_rate.as_deref() == Some("48000")
+            && self.channel_layout.as_deref() == Some("stereo")
+    }
 }
 
 fn positive(value: Option<&str>) -> Option<f64> {
@@ -186,6 +199,13 @@ pub(crate) async fn probe(
             ))
         }
     };
+    let can_copy_audio = audio.is_some_and(Stream::is_target_audio);
+    let audio_bitrate_kbps = audio.map(|stream| {
+        parse::<u32>(stream.bit_rate.as_deref())
+            .filter(|&rate| can_copy_audio && rate > 0)
+            .map(|rate| rate.div_ceil(1000))
+            .unwrap_or(AAC_BITRATE_KBPS)
+    });
     Ok(Media {
         path: path.to_owned(),
         name: path
@@ -200,6 +220,8 @@ pub(crate) async fn probe(
         size: meta.len(),
         video_codec: video.codec_name.clone(),
         audio_codec: audio.map(|s| s.codec_name.clone()),
+        audio_bitrate_kbps,
+        can_copy_audio,
         sample_rate: parse(audio.and_then(|s| s.sample_rate.as_deref())),
         channel_layout: audio.and_then(|s| s.channel_layout.clone()),
         container: data.format.format_name,
@@ -216,7 +238,6 @@ pub(crate) async fn probe(
         level: video.level,
         pixel_format: video.pix_fmt.clone(),
         has_b_frames: video.has_b_frames,
-        audio_profile: audio.and_then(|s| s.profile.clone()),
         has_video_duration: video_duration.is_some(),
     })
 }

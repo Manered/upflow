@@ -1,8 +1,8 @@
-use super::{
-    change_child, child, chunk_offsets, invalid, offset_width, read_offset, rewrite, table,
-    u32_at, write_atom, FileAtom, LFE_SILENCE, REPLACED_PACKETS,
-};
 use super::index::{place_index, shift_media};
+use super::{
+    change_child, child, chunk_offsets, invalid, offset_width, read_offset, rewrite, table, u32_at,
+    write_atom, FileAtom, LFE_SILENCE, REPLACED_PACKETS,
+};
 use std::{
     fs::OpenOptions,
     io::{self, Seek, SeekFrom, Write},
@@ -269,4 +269,3 @@ pub(crate) fn patch_audio_tail(path: &Path) -> io::Result<bool> {
     }
     Err(invalid("MP4 faststart index is missing"))
 }
-

@@ -1,4 +1,4 @@
-import type { FrameSize } from "./api";
+import { isWindows, type FrameSize } from "./api";
 
 const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 
@@ -21,7 +21,7 @@ export function timeLabel(seconds: number) {
 }
 
 export function fileLabel(path: string) {
-  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+  return path.split(isWindows ? /[\\/]/ : "/").filter(Boolean).at(-1) ?? path;
 }
 
 export const fpsLabel = (fps: number) => `${decimal.format(fps)} fps`;

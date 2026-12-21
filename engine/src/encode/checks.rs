@@ -1,7 +1,7 @@
 use super::*;
 use crate::process;
 use std::{env, fs, path::PathBuf};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::{process::Command as StdCommand, sync::Mutex};
 
 fn ffmpeg_tools() -> Tools {
@@ -9,6 +9,35 @@ fn ffmpeg_tools() -> Tools {
         ffmpeg: env::var_os("UPFLOW_TEST_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
         ffprobe: env::var_os("UPFLOW_TEST_FFPROBE").map_or_else(|| "ffprobe".into(), PathBuf::from),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_gpu_paths_prefer_the_matching_decoder_and_allow_device_fallback() {
+    let acceleration = Acceleration {
+        decoders: vec!["vaapi", "cuda"],
+        encoders: Vec::new(),
+    };
+    let order = |encoder| {
+        acceleration
+            .decode_options(Some(encoder))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(GpuEncoder::Nvenc),
+        [Some("cuda"), Some("vaapi"), None]
+    );
+    assert_eq!(
+        order(GpuEncoder::Vaapi),
+        [Some("vaapi"), Some("cuda"), None]
+    );
+    assert!(can_retry(&Error::new(
+        "permissionDenied",
+        "Access was denied.",
+        "/dev/dri/renderD128"
+    )));
+    assert!(!can_retry(&Error::cancelled()));
+    assert!(!can_retry(&Error::new("diskFull", "Disk full.", "")));
 }
 
 #[tokio::test]
@@ -74,7 +103,7 @@ async fn rejects_b_frames_with_flat_presentation_offsets() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires FFmpeg and FFprobe with libx264"]
 async fn unavailable_gpu_retries_with_cpu() {
@@ -102,7 +131,7 @@ async fn unavailable_gpu_retries_with_cpu() {
     let mock = directory.path().join("mock-ffmpeg");
     let ffmpeg = tools.ffmpeg.to_str().unwrap().replace('\'', "'\"'\"'");
     fs::write(&mock, format!(
-        "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n    h264_nvenc|h264_amf|d3d11va|cuda) echo 'Video device unavailable' >&2; exit 1;;\n  esac\ndone\nexec '{ffmpeg}' \"$@\"\n"
+        "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n    h264_nvenc|h264_amf|h264_vaapi|vaapi|cuda) echo 'Video device unavailable' >&2; exit 1;;\n  esac\ndone\nexec '{ffmpeg}' \"$@\"\n"
     )).unwrap();
     fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -110,7 +139,6 @@ async fn unavailable_gpu_retries_with_cpu() {
     let job = Conversion {
         source,
         directory: None,
-        frame_size: None,
         settings: Settings {
             threads: 2,
             ..Settings::default()
@@ -128,17 +156,11 @@ async fn unavailable_gpu_retries_with_cpu() {
         level: "4.2",
         gpu_level: "3.1",
         time_base: "demux",
-        filter: None,
-        filter_threads: 1,
         started: Instant::now(),
     };
     let target = ExportTarget {
         path: &directory.path().join("output.mp4"),
         directory: directory.path(),
-        frame_size: FrameSize {
-            width: media.width,
-            height: media.height,
-        },
     };
     let messages = Mutex::new(Vec::new());
     let report = |event| {
@@ -156,6 +178,13 @@ async fn unavailable_gpu_retries_with_cpu() {
     let cuda_args: Vec<_> = cuda_command.as_std().get_args().collect();
     assert!(cuda_args
         .windows(2)
+        .any(|args| args[0] == "-level:v" && args[1] == "auto"));
+    let input = cuda_args.iter().position(|arg| *arg == "-i").unwrap();
+    assert!(cuda_args[..input]
+        .windows(2)
+        .any(|args| args[0] == "-threads:0" && args[1] == "1"));
+    assert!(cuda_args
+        .windows(2)
         .any(|args| args[0] == "-pix_fmt" && args[1] == "cuda"));
     assert!(!cuda_args.contains(&std::ffi::OsStr::new("-vf")));
     let amf_command = encoder.command(
@@ -171,11 +200,32 @@ async fn unavailable_gpu_retries_with_cpu() {
     assert!(amf_args
         .windows(2)
         .any(|args| args[0] == "-max_b_frames" && args[1] == "0"));
+    let vaapi_command = encoder.command(
+        Pass::GpuOutput(GpuEncoder::Vaapi),
+        None,
+        target.path,
+        target.path,
+    );
+    let vaapi_args: Vec<_> = vaapi_command.as_std().get_args().collect();
+    assert!(vaapi_args
+        .windows(2)
+        .any(|args| args[0] == "-init_hw_device" && args[1] == "vaapi=va"));
+    assert!(vaapi_args
+        .windows(2)
+        .any(|args| { args[0] == "-vf" && args[1] == "format=nv12,hwupload" }));
+    let vaapi_decode_command = encoder.command(
+        Pass::GpuOutput(GpuEncoder::Vaapi),
+        Some("vaapi"),
+        target.path,
+        target.path,
+    );
+    let vaapi_decode_args: Vec<_> = vaapi_decode_command.as_std().get_args().collect();
+    assert!(!vaapi_decode_args.contains(&std::ffi::OsStr::new("-vf")));
     let output = encoder
         .export_using(
             Acceleration {
-                decoders: vec!["d3d11va", "cuda"],
-                encoders: vec![GpuEncoder::Nvenc, GpuEncoder::Amf],
+                decoders: vec!["vaapi", "cuda"],
+                encoders: vec![GpuEncoder::Nvenc, GpuEncoder::Amf, GpuEncoder::Vaapi],
             },
             &target,
             &cancel,
@@ -188,24 +238,46 @@ async fn unavailable_gpu_retries_with_cpu() {
     let cuda = messages
         .find("Pass 1 of 1 | h264_nvenc | Decoder: cuda")
         .unwrap();
-    let d3d11 = messages
-        .find("Pass 1 of 1 | h264_nvenc | Decoder: d3d11va")
+    let vaapi = messages
+        .find("Pass 1 of 1 | h264_nvenc | Decoder: vaapi")
         .unwrap();
     let cpu = messages
         .find("Pass 1 of 1 | h264_nvenc | Decoder: CPU")
         .unwrap();
-    assert!(cuda < d3d11 && d3d11 < cpu);
+    assert!(cuda < vaapi && vaapi < cpu);
     let amf = messages
         .find("Pass 1 of 1 | h264_amf | Decoder: CPU")
+        .unwrap();
+    let vaapi_encoder = messages
+        .find("Pass 1 of 1 | h264_vaapi | Decoder: vaapi")
         .unwrap();
     let x264 = messages
         .find("Pass 2 of 2 | libx264 | Decoder: CPU")
         .unwrap();
-    assert!(cpu < amf && amf < x264);
+    assert!(cpu < amf && amf < vaapi_encoder && vaapi_encoder < x264);
     assert!(messages.contains("GPU decoding unavailable"));
     assert_eq!(output.encoder, "libx264");
     assert_eq!(output.decoder, None);
     assert_eq!(output.media.frames, Some(output.frames));
+
+    let mut ten_bit = probe(&job.source, &job.tools, &cancel).await.unwrap();
+    ten_bit.pixel_format = Some("yuv420p10le".into());
+    let encoder = Encoder {
+        media: &ten_bit,
+        ..encoder
+    };
+    for (decoder, filter) in [
+        ("vaapi", "scale_vaapi=format=nv12"),
+        ("cuda", "hwdownload,format=p010le,format=nv12,hwupload"),
+    ] {
+        let command = encoder.command(
+            Pass::GpuOutput(GpuEncoder::Vaapi),
+            Some(decoder),
+            target.path,
+            target.path,
+        );
+        assert!(command.as_std().get_args().any(|arg| arg == filter));
+    }
 }
 
 #[tokio::test]
@@ -288,9 +360,7 @@ async fn benchmark_acceleration() {
         match result {
             Ok(export) => {
                 let output = export.media;
-                if output.sample_rate == Some(48_000)
-                    && output.channel_layout.as_deref() == Some("stereo")
-                {
+                if output.can_copy_audio {
                     mp4::patch_audio_tail(target.path).unwrap();
                 }
                 let mut hash = Sha256::new();

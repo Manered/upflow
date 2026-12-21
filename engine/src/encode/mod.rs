@@ -128,7 +128,8 @@ async fn encode(
             )
         })?;
     // leave room for x264 stats and faststart, simple clips usually need less
-    let expected = (media.duration * f64::from((bitrate_kbps + 160) * 125) * 1.08) as u64;
+    let total_kbps = bitrate_kbps + media.audio_bitrate_kbps.unwrap_or_default();
+    let expected = (media.duration * f64::from(total_kbps) * 125.0 * 1.08) as u64;
     if fs2::available_space(&directory).is_ok_and(|available| available < expected) {
         return Err(Error::new(
             "diskFull",
@@ -165,48 +166,27 @@ async fn encode(
         encoder: video_encoder,
         decoder,
     } = encoder.export(&target, cancel, log, checkpoint).await?;
-    let gpu = video_encoder != "libx264";
     check_cancel(cancel)?;
     (log.report)(Event::Finalizing);
     let audio_patch = if output.audio_codec.is_none() {
         AudioPatch::NoAudio
-    } else if output.sample_rate == Some(48_000)
-        && output.channel_layout.as_deref() == Some("stereo")
-    {
+    } else {
         check_cancel(cancel)?;
         let staged = temp_path.to_owned();
+        let message = "Could not apply the MP4 audio patch.";
         let patched = tokio::task::spawn_blocking(move || mp4::patch_audio_tail(&staged))
             .await
-            .map_err(|error| {
-                Error::new(
-                    "invalidOutput",
-                    "Could not apply the MP4 audio patch.",
-                    error,
-                )
-            })?
-            .map_err(|error| {
-                Error::io(
-                    error,
-                    "invalidOutput",
-                    "Could not apply the MP4 audio patch.",
-                )
-            })?;
+            .map_err(|error| Error::new("invalidOutput", message, error))?
+            .map_err(|error| Error::io(error, "invalidOutput", message))?;
         if patched {
-            output = probe(temp_path, &job.tools, cancel).await?;
-            validate(
-                &media,
-                &output,
-                frames,
-                if gpu { gpu_level } else { level },
-                gpu,
-            )?;
+            output = encoder
+                .verify(&target, frames, video_encoder != "libx264", cancel)
+                .await?;
             log.line("Applied the four-packet MP4 audio tail patch.".into());
             AudioPatch::Applied
         } else {
             AudioPatch::TooShort
         }
-    } else {
-        AudioPatch::NeedsStereo
     };
     check_cancel(cancel)?;
     let path = deliver(temp, &directory, &media.path)?;
@@ -221,6 +201,7 @@ async fn encode(
         size: output.size,
         directory,
         audio_patch,
+        audio_copied: media.can_copy_audio,
         encoder: video_encoder,
         decoder: decoder.unwrap_or("cpu"),
     })
@@ -272,6 +253,12 @@ struct ExportTarget<'a> {
 }
 
 fn can_retry(error: &Error) -> bool {
+    // Device nodes commonly report permission errors in containers and on
+    // systems where the user is not in the video/render group. Another GPU
+    // path or the CPU encoder can still succeed.
+    if cfg!(target_os = "linux") && error.code == "permissionDenied" {
+        return true;
+    }
     !matches!(
         error.code,
         "cancelled" | "permissionDenied" | "diskFull" | "outputDirectory"
@@ -416,7 +403,7 @@ impl Encoder<'_> {
             ));
         }
         let media = self.verify(target, frames, true, cancel).await?;
-        if matches!(encoder, GpuEncoder::Amf | GpuEncoder::MediaFoundation) {
+        if !matches!(encoder, GpuEncoder::Nvenc) {
             verify_reordered_timestamps(&media, &self.job.tools, cancel).await?;
         }
         Ok(Encoded {

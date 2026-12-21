@@ -20,6 +20,8 @@ pub fn command(path: &Path) -> Command {
 }
 
 pub fn spawn(command: &mut Command) -> Result<(Child, ProcessTree), Error> {
+    #[cfg(target_os = "linux")]
+    linux::prepare(command);
     let mut child = command
         .spawn()
         .map_err(|e| Error::io(e, "missingTool", "Could not start FFmpeg or FFprobe."))?;
@@ -37,13 +39,13 @@ pub async fn capture(command: &mut Command, cancel: &CancellationToken) -> Resul
     let read_output = async {
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
-        let (status, _, _) = tokio::try_join!(
-            child.wait(),
+        // Keep the leader's PID reserved until its group has closed both pipes.
+        tokio::try_join!(
             stdout.read_to_end(&mut stdout_bytes),
             stderr.read_to_end(&mut stderr_bytes),
         )?;
         Ok::<_, io::Error>(Output {
-            status,
+            status: child.wait().await?,
             stdout: stdout_bytes,
             stderr: stderr_bytes,
         })
@@ -58,17 +60,109 @@ pub async fn capture(command: &mut Command, cancel: &CancellationToken) -> Resul
             }
         }
     };
-    tree.close();
     if result.is_err() {
+        drop(tree);
         let _ = child.kill().await;
+    } else {
+        tree.close();
     }
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use linux::ProcessTree;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::ffi::{c_int, c_ulong};
+
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const SIGKILL: c_int = 9;
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+        fn getppid() -> c_int;
+        fn kill(pid: c_int, signal: c_int) -> c_int;
+    }
+
+    pub(super) fn prepare(command: &mut Command) {
+        let parent = std::process::id();
+        command.process_group(0);
+        // SAFETY: only non-allocating system calls run between fork and exec.
+        // Recheck the parent in case the app exited before the signal was armed.
+        unsafe {
+            command.pre_exec(move || {
+                if prctl(
+                    PR_SET_PDEATHSIG,
+                    SIGKILL as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                ) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if getppid() as u32 != parent {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub struct ProcessTree(Option<c_int>);
+
+    impl ProcessTree {
+        pub(super) fn attach(child: &Child) -> io::Result<Self> {
+            let pid = child
+                .id()
+                .filter(|&pid| pid > 1)
+                .ok_or_else(|| io::Error::other("process ID unavailable"))?;
+            Ok(Self(Some(pid as c_int)))
+        }
+
+        pub fn close(mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for ProcessTree {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: the negative ID targets only the new process group
+                // created above, including children of a custom FFmpeg wrapper.
+                unsafe {
+                    kill(-pid, SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_closes_pipes_inherited_by_wrapper_children() {
+        let mut wrapper = command(Path::new("/bin/sh"));
+        wrapper
+            .args(["-c", "sleep 30 & echo ready; wait"])
+            .stdout(Stdio::piped());
+        let (mut child, tree) = spawn(&mut wrapper).unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        pipe.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready\n");
+        drop(tree);
+        let mut output = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), pipe.read_to_end(&mut output))
+            .await
+            .expect("wrapper child still holds the pipe")
+            .unwrap();
+        assert!(!child.wait().await.unwrap().success());
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct ProcessTree;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl ProcessTree {
     fn attach(_: &Child) -> io::Result<Self> {
         Ok(Self)

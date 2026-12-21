@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { sep } from "@tauri-apps/api/path";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -17,9 +18,20 @@ export type Settings = {
 
 export const bitrateOptionsKbps = [12_450, 16_600, 24_900, 33_200, 49_900];
 
-const bitrateFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const bitrateFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 
 export const bitrateMbps = (kbps: number) => bitrateFormat.format(kbps / 1000);
+
+export function validBitrateKbps(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 1_000_000;
+}
+
+export function parseBitrateMbps(value: string): number | null {
+  const normalized = value.trim().replace(",", ".");
+  if (!/^\d+(?:\.\d{1,3})?$/.test(normalized)) return null;
+  const kbps = Math.round(Number(normalized) * 1000);
+  return validBitrateKbps(kbps) ? kbps : null;
+}
 
 // the bitrate options double as the recommendations for 1080p 30/60/120 and
 // 4k 60, so snap the calculated value to the nearest one
@@ -52,20 +64,23 @@ export type Media = FrameSize & {
   size: number;
   videoCodec: string;
   audioCodec: string | null;
+  canCopyAudio: boolean;
+  audioBitrateKbps: number | null;
   sampleRate: number | null;
   channelLayout: string | null;
   container: string;
 };
 
-export type AudioPatch = "applied" | "noAudio" | "needsStereo" | "tooShort";
+export type AudioPatch = "applied" | "noAudio" | "tooShort";
 export type Output = {
   path: string;
   name: string;
   size: number;
   directory: string;
   audioPatch: AudioPatch;
-  encoder: "libx264" | "h264_nvenc" | "h264_amf" | "h264_mf";
-  decoder: "cpu" | "d3d11va" | "cuda";
+  audioCopied: boolean;
+  encoder: "libx264" | "h264_nvenc" | "h264_amf" | "h264_mf" | "h264_vaapi";
+  decoder: "cpu" | "d3d11va" | "cuda" | "vaapi";
 };
 export type Progress = {
   pass: 1 | 2;
@@ -88,7 +103,7 @@ export function failure(error: unknown): Failure {
   return { code: "unexpected", message: "Something went wrong. Try again.", detail: String(error) };
 }
 
-// windows toast for a finished batch, only worth it when the app is in the background
+// A desktop notification for a finished batch, only useful while the app is in the background.
 export async function notifyExported(count: number) {
   try {
     let granted = await isPermissionGranted();
@@ -104,6 +119,7 @@ export async function notifyExported(count: number) {
 }
 
 export const windowApi = getCurrentWindow();
+export const isWindows = isTauri() && sep() === "\\";
 
 export const desktop = {
   settings: () => invoke<Settings>("get_settings"),
@@ -149,6 +165,9 @@ export const desktop = {
     }),
   chooseDirectory: () => open({ title: "Choose an output folder", directory: true }),
   chooseFFmpeg: () =>
-    open({ title: "Choose FFmpeg", filters: [{ name: "Executable", extensions: ["exe"] }] }),
+    open({
+      title: "Choose FFmpeg",
+      filters: isWindows ? [{ name: "Executable", extensions: ["exe"] }] : undefined,
+    }),
   toolsMissing: () => invoke<boolean>("tools_missing"),
 };

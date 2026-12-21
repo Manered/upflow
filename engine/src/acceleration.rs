@@ -3,13 +3,20 @@ use std::path::Path;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-const HARDWARE_DECODERS: [&str; 2] = ["d3d11va", "cuda"];
+const HARDWARE_DECODERS: [&str; 2] = if cfg!(target_os = "linux") {
+    ["vaapi", "cuda"]
+} else {
+    ["d3d11va", "cuda"]
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GpuEncoder {
     Nvenc,
     Amf,
+    #[cfg(windows)]
     MediaFoundation,
+    #[cfg(target_os = "linux")]
+    Vaapi,
 }
 
 impl GpuEncoder {
@@ -17,7 +24,10 @@ impl GpuEncoder {
         match self {
             Self::Nvenc => "h264_nvenc",
             Self::Amf => "h264_amf",
+            #[cfg(windows)]
             Self::MediaFoundation => "h264_mf",
+            #[cfg(target_os = "linux")]
+            Self::Vaapi => "h264_vaapi",
         }
     }
 
@@ -25,11 +35,13 @@ impl GpuEncoder {
         command.args(["-c:v", self.name()]);
         match self {
             Self::Nvenc => {
+                // NVENC can require a higher level for its rate control and
+                // reference frames. Validate the minimum on the finished MP4.
                 command.args([
                     "-profile:v",
                     "high",
                     "-level:v",
-                    level,
+                    "auto",
                     "-pix_fmt",
                     if cuda_frames { "cuda" } else { "yuv420p" },
                     "-preset",
@@ -69,6 +81,7 @@ impl GpuEncoder {
                     "0",
                 ]);
             }
+            #[cfg(windows)]
             Self::MediaFoundation => {
                 command.args([
                     "-hw_encoding",
@@ -85,6 +98,28 @@ impl GpuEncoder {
                     "2",
                 ]);
             }
+            #[cfg(target_os = "linux")]
+            Self::Vaapi => {
+                // FFmpeg names whole levels "4" and "5" here, not "4.0" and "5.0".
+                command.args([
+                    "-profile:v",
+                    "high",
+                    "-level:v",
+                    &level.replace('.', ""),
+                    "-pix_fmt",
+                    "vaapi",
+                    "-bf",
+                    "3",
+                ]);
+            }
+        }
+    }
+
+    pub(crate) fn uses_vaapi(self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Vaapi => true,
+            _ => false,
         }
     }
 }
@@ -105,7 +140,7 @@ impl Acceleration {
             decoders: Vec::new(),
             encoders: Vec::new(),
         };
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "linux")) {
             return Ok(acceleration);
         }
         if settings.gpu_decoding
@@ -123,17 +158,21 @@ impl Acceleration {
         }
         if settings.gpu_encoding {
             let list = ffmpeg_list(&tools.ffmpeg, "-encoders", cancel).await?;
-            acceleration.encoders = [
+            let candidates = [
                 GpuEncoder::Nvenc,
                 GpuEncoder::Amf,
+                #[cfg(windows)]
                 GpuEncoder::MediaFoundation,
-            ]
-            .into_iter()
-            .filter(|encoder| {
-                list.lines()
-                    .any(|line| line.split_ascii_whitespace().nth(1) == Some(encoder.name()))
-            })
-            .collect();
+                #[cfg(target_os = "linux")]
+                GpuEncoder::Vaapi,
+            ];
+            acceleration.encoders = candidates
+                .into_iter()
+                .filter(|encoder| {
+                    list.lines()
+                        .any(|line| line.split_ascii_whitespace().nth(1) == Some(encoder.name()))
+                })
+                .collect();
         }
         Ok(acceleration)
     }

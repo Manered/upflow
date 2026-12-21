@@ -56,3 +56,21 @@ pub(crate) fn find_level(
         })
         .map(|(level, _, _, _)| level)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_bitrate_selects_the_required_level() {
+        let size = FrameSize {
+            width: 1_920,
+            height: 1_080,
+        };
+
+        assert_eq!(level_for(size, 60.0, 27_321).unwrap(), "4.2");
+        assert_eq!(level_for(size, 60.0, 70_000).unwrap(), "5.0");
+        assert_eq!(level_for(size, 60.0, 1_000_000).unwrap(), "6.2");
+        assert!(level_for(size, 60.0, 1_000_001).is_err());
+    }
+}

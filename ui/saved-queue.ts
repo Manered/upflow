@@ -1,4 +1,4 @@
-import { bitrateOptionsKbps } from "./api";
+import { isWindows, validBitrateKbps } from "./api";
 
 export type SavedVideo = { path: string; bitrate?: number };
 
@@ -11,18 +11,19 @@ export function readQueue(): SavedVideo[] {
     const paths = new Set<string>();
     return stored.flatMap((item): SavedVideo[] => {
       if (typeof item?.path !== "string" || !item.path.trim()) return [];
-      const key = item.path.toLowerCase();
+      const key = pathKey(item.path);
       if (paths.has(key)) return [];
       paths.add(key);
-      const bitrate = item.bitrate;
-      return [{
-        path: item.path,
-        bitrate: bitrateOptionsKbps.includes(bitrate) ? bitrate : undefined,
-      }];
+      const bitrate = validBitrateKbps(item.bitrate) ? item.bitrate : undefined;
+      return [{ path: item.path, bitrate }];
     });
   } catch {
     return [];
   }
+}
+
+export function pathKey(path: string) {
+  return isWindows ? path.toLowerCase() : path;
 }
 
 export function writeQueue(snapshot: string) {

@@ -1,64 +1,9 @@
-import * as Select from "@radix-ui/react-select";
-import { Check, ChevronDown, CircleAlert, CircleSlash, FileVideo, LoaderCircle } from "lucide-react";
+import { Check, CircleAlert, CircleSlash, FileVideo, LoaderCircle } from "lucide-react";
 import type { ReactNode } from "react";
-import { fileLabel, fpsLabel, frameSizeLabel, remainingLabel, sizeLabel, timeLabel } from "./format";
-import { bitrateMbps, bitrateOptionsKbps, recommendedBitrateKbps, type Media } from "./api";
-import { isFinished, jobBitrate, type Job } from "./queue";
+import { BitrateChip } from "./bitrate-chip";
 import { Hint } from "./components";
-
-// what one file costs on disk at its bitrate, before converting
-function exportEstimate(item: Job): number | null {
-  if (!item.media || isFinished(item) || item.status === "alreadyPatched") return null;
-  const bitrate = jobBitrate(item);
-  if (!bitrate) return null;
-  const audioKbps = item.media.audioCodec ? 160 : 0;
-  return (bitrate + audioKbps) * 125 * item.media.duration;
-}
-
-function BitrateChip({ job, media, onChange }: {
-  job: Job;
-  media: Media;
-  onChange: (bitrate: number | null) => void;
-}) {
-  const auto = recommendedBitrateKbps(media);
-  const effective = job.bitrateOverride ?? auto;
-  return (
-    <Select.Root
-      value={job.bitrateOverride === undefined ? "auto" : String(job.bitrateOverride)}
-      onValueChange={(value) => onChange(value === "auto" ? null : Number(value))}
-    >
-      <Select.Trigger
-        className="bitrate-chip"
-        aria-label={`Bitrate for ${media.name}`}
-        disabled={job.status === "encoding"}
-      >
-        <Select.Value>{bitrateMbps(effective)} Mbps</Select.Value>
-        <Select.Icon asChild><ChevronDown /></Select.Icon>
-      </Select.Trigger>
-      <Select.Portal>
-        <Select.Content
-          className="bitrate-menu"
-          position="popper"
-          sideOffset={6}
-          collisionPadding={10}
-        >
-          <Select.Viewport className="bitrate-options">
-            <Select.Item value="auto" className="bitrate-option">
-              <Select.ItemText>Auto ({bitrateMbps(auto)} Mbps)</Select.ItemText>
-              <Select.ItemIndicator asChild><Check /></Select.ItemIndicator>
-            </Select.Item>
-            {bitrateOptionsKbps.map((kbps) => (
-              <Select.Item key={kbps} value={String(kbps)} className="bitrate-option">
-                <Select.ItemText>{bitrateMbps(kbps)} Mbps</Select.ItemText>
-                <Select.ItemIndicator asChild><Check /></Select.ItemIndicator>
-              </Select.Item>
-            ))}
-          </Select.Viewport>
-        </Select.Content>
-      </Select.Portal>
-    </Select.Root>
-  );
-}
+import { fileLabel, fpsLabel, frameSizeLabel, remainingLabel, sizeLabel, timeLabel } from "./format";
+import { exportEstimate, isFinished, type Job } from "./queue";
 
 export function QueueRow({ item, onBitrateChange, eta, children }: {
   item: Job;
@@ -85,7 +30,7 @@ export function QueueRow({ item, onBitrateChange, eta, children }: {
   else if (item.output && item.output.audioPatch !== "applied") notice = "Audio patch skipped";
   else if (!item.output && audio && !item.issue) {
     if (!audio.audioCodec) notice = "No audio to patch";
-    else if (audio.sampleRate !== 48000 || audio.channelLayout !== "stereo") notice = "Audio patch needs 48 kHz stereo";
+    else if (!audio.canCopyAudio) notice = "Converting audio to 48 kHz stereo";
   }
 
   return (

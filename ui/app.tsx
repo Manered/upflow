@@ -23,7 +23,7 @@ import { LogDialog, Notifications, useNotifications } from "./feedback";
 import { ExtractScreen } from "./extract";
 import { Home } from "./home";
 import { Titlebar } from "./titlebar";
-import { isFinished, jobBitrate, useQueue, type Job } from "./queue";
+import { exportEstimate, isFinished, useQueue, type Job } from "./queue";
 import { QueueRow } from "./queue-row";
 import { SettingsDialog } from "./settings-dialog";
 import { Button, Hint } from "./components";
@@ -44,7 +44,6 @@ export function App() {
   const [toolsMissing, setToolsMissing] = useState(false);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const pickerOpen = useRef(false);
-  const modalOpenRef = useRef(false);
   const toolsMissingRef = useRef(false);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const convertButton = useRef<HTMLButtonElement>(null);
@@ -54,8 +53,6 @@ export function App() {
     ({ status }) => status === "pending" || status === "checking" || status === "ready",
   ).length;
   const inspecting = queue.jobs.some(({ status }) => status === "pending" || status === "checking");
-  const modalOpen = !!(settingsOpen || logId || detailsId || closePrompt);
-  modalOpenRef.current = modalOpen;
   toolsMissingRef.current = toolsMissing;
 
   function windowAction(action: Promise<unknown>) {
@@ -104,8 +101,9 @@ export function App() {
     let mounted = true;
     const update = desktop.onUpdate((value) => handlers.current.update(value));
     const close = desktop.onCloseRequest(() => handlers.current.closeRequested());
+    const modalOpen = () => document.querySelector('[role="dialog"]') !== null;
     const drag = windowApi.onDragDropEvent(({ payload }) => {
-      const allowed = !modalOpenRef.current && !pickerOpen.current && !toolsMissingRef.current;
+      const allowed = !modalOpen() && !pickerOpen.current && !toolsMissingRef.current;
       setDragging(allowed && (payload.type === "enter" || payload.type === "over"));
       if (allowed && payload.type === "drop") handlers.current.add(payload.paths);
     });
@@ -116,7 +114,7 @@ export function App() {
         .catch(() => {});
     });
     const handleShortcut = (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.key.toLowerCase() === "o" && !modalOpenRef.current) {
+      if (event.ctrlKey && event.key.toLowerCase() === "o" && !modalOpen()) {
         event.preventDefault();
         void handlers.current.pick();
       }
@@ -212,13 +210,9 @@ export function App() {
 
   const queued = queue.jobs.filter((item) => !isFinished(item));
   const finished = queue.jobs.filter(isFinished);
-  const estimate = queue.running || inspecting ? 0 : queued.reduce((bytes, item) => {
-    if (!item.media || item.status === "alreadyPatched") return bytes;
-    const bitrate = jobBitrate(item);
-    if (!bitrate) return bytes;
-    const audioKbps = item.media.audioCodec ? 160 : 0;
-    return bytes + (bitrate + audioKbps) * 125 * item.media.duration;
-  }, 0);
+  const estimate = queue.running || inspecting
+    ? 0
+    : queued.reduce((bytes, item) => bytes + (exportEstimate(item) ?? 0), 0);
   const logTrigger = useRef<HTMLElement | null>(null);
   const logJob = queue.jobs.find(({ id }) => id === logId);
   const detailsJob = queue.jobs.find(({ id }) => id === detailsId);
@@ -272,10 +266,10 @@ export function App() {
                 <Play />
               </Button>
             </Hint>
-            <Hint label="Show in Explorer">
+            <Hint label="Show in folder">
               <Button
                 variant="icon"
-                aria-label="Show in Explorer"
+                aria-label="Show in folder"
                 onClick={() => windowAction(desktop.openResult(output.path, true))}
               >
                 <FolderOpen />

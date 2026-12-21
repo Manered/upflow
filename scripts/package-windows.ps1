@@ -112,6 +112,10 @@ try {
                 $buildTarget
         }
         Copy-Item -LiteralPath (Join-Path $repositoryRoot "README.md") -Destination $applicationDirectory
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot "LICENSE") -Destination $applicationDirectory
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot "docs") -Destination $applicationDirectory -Recurse
+        $icons = New-Item -ItemType Directory -Path (Join-Path $applicationDirectory "shell\icons") -Force
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot "shell\icons\icon.png") -Destination $icons.FullName
         Copy-Item -LiteralPath (Join-Path $repositoryRoot "shell\icons\icon.ico") -Destination $applicationDirectory
 
         $archivePath = Join-Path $outputDirectoryPath "Upflow-$version-win-x64-portable.zip"

@@ -30,9 +30,10 @@ const metadata = JSON.parse(execFileSync("cargo", [
   "--filter-platform",
   target,
 ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+const resolvedPackages = new Set(metadata.resolve.nodes.map((node) => node.id));
 
 for (const crate of metadata.packages) {
-  if (metadata.workspace_members.includes(crate.id)) {
+  if (metadata.workspace_members.includes(crate.id) || !resolvedPackages.has(crate.id)) {
     continue;
   }
 

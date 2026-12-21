@@ -110,9 +110,11 @@ pub(crate) async fn run_pass(
         _ = cancel.cancelled() => Err(Error::cancelled()),
         result = consume => result,
     };
-    tree.close();
     if outcome.is_err() {
+        drop(tree);
         let _ = child.kill().await;
+    } else {
+        tree.close();
     }
     let status = outcome?;
     if !status.success() {

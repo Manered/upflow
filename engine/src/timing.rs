@@ -1,4 +1,4 @@
-use crate::media::{ffmpeg_error, LOCAL_FORMATS, Media};
+use crate::media::{ffmpeg_error, Media, LOCAL_FORMATS};
 use crate::{process, Error, Tools};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;

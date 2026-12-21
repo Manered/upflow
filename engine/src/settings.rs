@@ -7,9 +7,8 @@ use std::{
 };
 
 pub(crate) const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 16_600;
-/// bitrate options in kbps, they double as the recommendations for 1080p 30/60/120
-/// and 4k 60, so old saved values just snap to the nearest one
-pub(crate) const VIDEO_BITRATE_OPTIONS_KBPS: [u32; 5] = [12_450, 16_600, 24_900, 33_200, 49_900];
+pub(crate) const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
+pub(crate) const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,10 +58,9 @@ impl Settings {
         if !(1..=256).contains(&settings.threads) {
             settings.threads = 16;
         }
-        settings.video_bitrate_kbps = VIDEO_BITRATE_OPTIONS_KBPS
-            .into_iter()
-            .min_by_key(|option| option.abs_diff(settings.video_bitrate_kbps))
-            .unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS);
+        if !valid_video_bitrate(settings.video_bitrate_kbps) {
+            settings.video_bitrate_kbps = DEFAULT_VIDEO_BITRATE_KBPS;
+        }
         let has_valid_output_directory = settings
             .output_directory
             .as_ref()
@@ -102,10 +100,9 @@ impl Settings {
                 "",
             ));
         }
-        let has_valid_ffmpeg_path = self
-            .ffmpeg_path
-            .as_ref()
-            .is_none_or(|path| path.is_absolute() && path.is_file());
+        let has_valid_ffmpeg_path = self.ffmpeg_path.as_ref().is_none_or(|path| {
+            path.is_absolute() && path.metadata().is_ok_and(|m| crate::is_executable(&m))
+        });
         if !has_valid_ffmpeg_path {
             return Err(Error::new(
                 "missingTool",
@@ -117,12 +114,12 @@ impl Settings {
     }
 
     pub(crate) fn validate_video_bitrate(&self) -> Result<(), Error> {
-        if VIDEO_BITRATE_OPTIONS_KBPS.contains(&self.video_bitrate_kbps) {
+        if valid_video_bitrate(self.video_bitrate_kbps) {
             Ok(())
         } else {
             Err(Error::new(
                 "settings",
-                "Choose one of the bitrate options.",
+                "Enter a video bitrate from 0.1 to 1000 Mbps.",
                 "",
             ))
         }
@@ -140,5 +137,62 @@ impl Settings {
             Ok(())
         };
         write().map_err(|e| Error::io(e, "settings", "Could not save settings."))
+    }
+}
+
+fn valid_video_bitrate(bitrate_kbps: u32) -> bool {
+    (MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&bitrate_kbps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_bitrate_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = Settings {
+            video_bitrate_kbps: 27_321,
+            ..Settings::default()
+        };
+
+        settings.save(&path).unwrap();
+
+        assert_eq!(Settings::load(&path).video_bitrate_kbps, 27_321);
+    }
+
+    #[test]
+    fn bitrate_range_is_inclusive() {
+        for bitrate in [MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS] {
+            Settings {
+                video_bitrate_kbps: bitrate,
+                ..Settings::default()
+            }
+            .validate_video_bitrate()
+            .unwrap();
+        }
+
+        for bitrate in [MIN_VIDEO_BITRATE_KBPS - 1, MAX_VIDEO_BITRATE_KBPS + 1] {
+            let error = Settings {
+                video_bitrate_kbps: bitrate,
+                ..Settings::default()
+            }
+            .validate_video_bitrate()
+            .unwrap_err();
+            assert_eq!(error.code, "settings");
+        }
+    }
+
+    #[test]
+    fn invalid_saved_bitrate_uses_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"videoBitrateKbps":99}"#).unwrap();
+
+        assert_eq!(
+            Settings::load(&path).video_bitrate_kbps,
+            DEFAULT_VIDEO_BITRATE_KBPS
+        );
     }
 }
