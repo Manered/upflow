@@ -765,6 +765,50 @@ async fn interrupted_second_pass_reuses_exact_stats() {
 }
 
 #[tokio::test]
+#[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264"]
+async fn exports_full_range_h264_at_240_fps() {
+    let folder = tempfile::tempdir().unwrap();
+    let tools = tools();
+    let source = folder.path().join("full-range.mp4");
+    run(Command::new(&tools.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=240:d=0.25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=0.25",
+            "-c:v",
+            "libx264",
+            "-color_range",
+            "pc",
+            "-colorspace",
+            "bt709",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ])
+        .arg(&source));
+
+    let mut conversion = job(&source, folder.path(), &tools);
+    conversion.settings.video_bitrate_kbps = 24_900;
+    let output = convert(conversion, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+    let video = &probe(&tools.ffprobe, &output.path, false)["streams"][0];
+    assert_eq!(video["color_range"], "pc");
+    assert_eq!(video["nb_frames"], "60");
+    assert_eq!(video["avg_frame_rate"], "240/1");
+    assert!(output.audio_copied);
+    assert_eq!(output.audio_patch, AudioPatch::Applied);
+}
+
+#[tokio::test]
 #[ignore = "requires FFmpeg and FFprobe 7.1+ with libx264 on PATH or set via environment"]
 async fn recognizes_patched_files_and_prevents_double_patching() {
     let folder = tempfile::tempdir().unwrap();

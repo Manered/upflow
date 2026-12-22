@@ -32,7 +32,17 @@ Open **Export details** after a conversion to see which encoder and decoder ran.
 
 ## NixOS
 
-With [flakes enabled](https://wiki.nixos.org/wiki/Flakes), run `nix run github:Manered/upflow`. The first run builds upflow from source. The flake includes GTK, WebKitGTK, FFmpeg and FFprobe, so you can leave the FFmpeg path alone. You don't need `nix-ld`.
+With [flakes enabled](https://wiki.nixos.org/wiki/Flakes), run the prebuilt app on x86-64 Linux.
+
+```bash
+nix run github:Manered/upflow
+```
+
+To keep upflow in your app launcher, install it once with `nix profile add github:Manered/upflow`. To pin a release, append its tag, for example `github:Manered/upflow/v1.2.1`.
+
+Starting with v1.2.1, Nix downloads the Linux portable archive, checks its hash and sets up the desktop launcher. It may download runtime libraries on the first run. The flake supplies FFmpeg and FFprobe from nixpkgs, so leave the FFmpeg path at its default. You don't need `nix-ld`.
+
+To compile upflow yourself, run `nix run github:Manered/upflow#source`.
 
 Set `hardware.graphics.enable = true;` in your NixOS configuration and rebuild after any driver changes. upflow loads the [host graphics drivers](https://wiki.nixos.org/wiki/Graphics) from `/run/opengl-driver`.
 
@@ -45,7 +55,7 @@ Set `hardware.graphics.enable = true;` in your NixOS configuration and rebuild a
 
 ### Testing your GPU on NixOS
 
-Pick the command for your driver. From a local checkout, replace `github:Manered/upflow` with `.`.
+This optional check compiles a Rust test program. Running the desktop app skips this step. Pick the command for your driver. From a local checkout, replace `github:Manered/upflow` with `.`.
 
 ```bash
 # NVIDIA

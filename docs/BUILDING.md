@@ -38,15 +38,27 @@ The AppImage and portable archive land in `release/`. Set `UPFLOW_TEST_ENCODER` 
 
 ## NixOS
 
-With [flakes enabled](https://wiki.nixos.org/wiki/Flakes), you can build and run the app from a checkout.
+With [flakes enabled](https://wiki.nixos.org/wiki/Flakes), use `#source` to build your checkout. The default package uses the prebuilt Linux release.
 
 ```bash
-nix run .
-nix build .
+nix run .#source
+nix build .#source
 nix flake check
 ```
 
-`nix build` creates `./result/bin/upflow`. The flake checks run in a sandbox. To test against your own graphics driver, run the [GPU check](LINUX.md#testing-your-gpu-on-nixos) separately.
+`nix build .#source` creates `./result/bin/upflow`. The flake checks both packages and runs the media tests. To test against your own graphics driver, run the [GPU check](LINUX.md#testing-your-gpu-on-nixos) separately.
+
+### Preparing a release
+
+Build the Linux portable archive first. Set the release hash in `flake.nix` to the output of `nix hash file release/Upflow-<version>-linux-x64-portable.tar.gz`. Before publishing, run the following from the repository root, replacing the version with the one you're releasing.
+
+```bash
+nix-store --add-fixed sha256 release/Upflow-1.2.1-linux-x64-portable.tar.gz
+nix flake check
+nix run .
+```
+
+Upload that exact archive to the corresponding GitHub release. Repacking the archive changes its hash.
 
 ## GPU support
 

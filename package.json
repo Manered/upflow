@@ -1,6 +1,6 @@
 {
   "name": "upflow",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "A portable two-pass H.264 converter",
   "scripts": {
     "dev": "vite",

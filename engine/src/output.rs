@@ -92,8 +92,9 @@ pub(crate) fn validate(
     if !level_ok {
         problems.push("the encoded level doesn't match what was requested");
     }
-    if output.pixel_format.as_deref() != Some("yuv420p") {
-        problems.push("the pixel format isn't yuv420p");
+    // FFprobe can report full-range 8-bit 4:2:0 as yuvj420p.
+    if !matches!(output.pixel_format.as_deref(), Some("yuv420p" | "yuvj420p")) {
+        problems.push("expected 8-bit 4:2:0 video (yuv420p or yuvj420p)");
     }
     if !output.container.split(',').any(|format| format == "mp4") {
         problems.push("the container isn't mp4");

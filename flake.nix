@@ -114,10 +114,82 @@
         exec ${gpuTest}/bin/upflow-gpu-test --ignored --exact linux_acceleration_switches
       '';
 
-      upflow = pkgs.rustPlatform.buildRustPackage (
-        rust
+      desktop = {
+        pname = "upflow";
+        inherit version;
+        desktopItems = [
+          (pkgs.makeDesktopItem {
+            name = "upflow";
+            desktopName = "Upflow";
+            exec = "upflow";
+            icon = "upflow";
+            categories = [
+              "AudioVideo"
+              "Video"
+            ];
+          })
+        ];
+        postInstall = ''
+          # Keep the tools next to current_exe() without putting a second
+          # ffmpeg on the user's PATH when installing Upflow into a profile.
+          mkdir -p "$out/libexec/upflow"
+          mv "$out/bin/upflow" "$out/libexec/upflow/"
+          ln -s ${mediaTools}/bin/{ffmpeg,ffprobe} "$out/libexec/upflow/"
+          install -Dm644 shell/icons/icon.png "$out/share/icons/hicolor/256x256/apps/upflow.png"
+          mkdir -p "$out/share/doc"
+          cp -r ${documentation} "$out/share/doc/upflow"
+        '';
+        dontWrapGApps = true;
+        preFixup = ''
+          makeWrapper "$out/libexec/upflow/upflow" "$out/bin/upflow" \
+            "''${gappsWrapperArgs[@]}" --suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils ]}
+        '';
+        meta = {
+          description = "Portable H.264 video converter";
+          homepage = "https://github.com/Manered/upflow";
+          license = lib.licenses.gpl3Only;
+          mainProgram = "upflow";
+          platforms = [ system ];
+        };
+      };
+
+      # Only use the desktop executable from the portable archive. Both builds
+      # use the same Nix-provided FFmpeg wrappers and host graphics drivers.
+      upflow = pkgs.stdenvNoCC.mkDerivation (
+        desktop
         // {
-          pname = "upflow";
+          src = pkgs.fetchurl {
+            url = "https://github.com/Manered/upflow/releases/download/v${version}/Upflow-${version}-linux-x64-portable.tar.gz";
+            hash = "sha256-WrHKiVl5bRrJZEA+21qEIUOh8fulkNv1qb6DH2C23xk=";
+          };
+          nativeBuildInputs = with pkgs; [
+            autoPatchelfHook
+            wrapGAppsHook3
+            copyDesktopItems
+          ];
+          buildInputs = with pkgs; [
+            gtk3
+            webkitgtk_4_1
+            libsoup_3
+            glib-networking
+            glib
+            gdk-pixbuf
+            cairo
+            dbus
+            stdenv.cc.cc.lib
+          ];
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 upflow "$out/bin/upflow"
+            runHook postInstall
+          '';
+        }
+      );
+
+      fromSource = pkgs.rustPlatform.buildRustPackage (
+        rust
+        // desktop
+        // {
           nativeBuildInputs = with pkgs; [
             pkg-config
             wrapGAppsHook3
@@ -130,18 +202,6 @@
             libsoup_3
             glib-networking
           ];
-          desktopItems = [
-            (pkgs.makeDesktopItem {
-              name = "upflow";
-              desktopName = "Upflow";
-              exec = "upflow";
-              icon = "upflow";
-              categories = [
-                "AudioVideo"
-                "Video"
-              ];
-            })
-          ];
           preBuild = "cp -r ${frontend} dist";
           buildFeatures = [ "upflow/custom-protocol" ];
           cargoBuildFlags = [
@@ -153,28 +213,6 @@
             "upflow-engine"
           ];
           checkFeatures = [ ];
-          postInstall = ''
-            # Keep the tools next to current_exe() without putting a second
-            # ffmpeg on the user's PATH when installing Upflow into a profile.
-            mkdir -p "$out/libexec/upflow"
-            mv "$out/bin/upflow" "$out/libexec/upflow/"
-            ln -s ${mediaTools}/bin/{ffmpeg,ffprobe} "$out/libexec/upflow/"
-            install -Dm644 shell/icons/icon.png "$out/share/icons/hicolor/256x256/apps/upflow.png"
-            mkdir -p "$out/share/doc"
-            cp -r ${documentation} "$out/share/doc/upflow"
-          '';
-          dontWrapGApps = true;
-          preFixup = ''
-            makeWrapper "$out/libexec/upflow/upflow" "$out/bin/upflow" \
-              "''${gappsWrapperArgs[@]}" --suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils ]}
-          '';
-          meta = {
-            description = "Portable H.264 video converter";
-            homepage = "https://github.com/Manered/upflow";
-            license = lib.licenses.gpl3Only;
-            mainProgram = "upflow";
-            platforms = [ system ];
-          };
         }
       );
     in
@@ -182,6 +220,7 @@
       packages.${system} = {
         default = upflow;
         inherit upflow;
+        source = fromSource;
       };
       apps.${system} = {
         default = {
@@ -197,6 +236,7 @@
       };
       checks.${system} = {
         inherit upflow;
+        source = fromSource;
         transcode =
           pkgs.runCommand "upflow-transcode-check"
             {
@@ -205,6 +245,7 @@
             ''
               ${gpuTest}/bin/upflow-gpu-test --ignored --exact \
                 inputs_progress_collision_and_errors \
+                exports_full_range_h264_at_240_fps \
                 normalizes_audio_and_keeps_silent_videos_silent \
                 recognizes_patched_files_and_prevents_double_patching \
                 downmixes_surround_and_passes_custom_bitrate_to_both_passes

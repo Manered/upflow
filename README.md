@@ -18,7 +18,7 @@ upflow prepares clips for TikTok without changing the resolution or frame rate. 
 
 - On **Windows**, extract the [portable ZIP](https://github.com/Manered/upflow/releases/latest) and open `Upflow.exe`.
 - On **Linux**, make the [AppImage](https://github.com/Manered/upflow/releases/latest) executable and run it. There's also a [portable archive](docs/LINUX.md#portable-archive).
-- On **NixOS** with flakes enabled, run `nix run github:Manered/upflow`.
+- On **NixOS** with flakes enabled, run `nix run github:Manered/upflow` for the prebuilt app.
 
 ## Features
 
@@ -32,6 +32,10 @@ upflow prepares clips for TikTok without changing the resolution or frame rate. 
 The workaround for TikTok's video compression is in the audio. After encoding the video as H.264, upflow [replaces the last four audio packets](docs/PATCHING.md) with about 85 ms of silence.
 
 Clips without audio still export, but there's nothing to patch. TikTok can still re-encode a patched upload.
+
+## Credits
+
+Thanks to [@scaredcat719](https://github.com/scaredcat719) for testing upflow on NixOS and catching a bug with full-range recordings.
 
 ---
 
